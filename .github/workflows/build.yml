@@ -1,0 +1,52 @@
+name: Build Windows exe
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt pyinstaller
+
+      - name: Build
+        run: pyinstaller --onefile --name LLMChat --icon icon.ico --collect-submodules uvicorn app7.py
+
+      - name: Check that the exe starts
+        shell: pwsh
+        run: |
+          $p = Start-Process .\dist\LLMChat.exe -PassThru
+          $ok = $false
+          foreach ($i in 1..30) {
+            Start-Sleep 1
+            try { Invoke-WebRequest http://127.0.0.1:8000 -UseBasicParsing | Out-Null; $ok = $true; break } catch {}
+          }
+          taskkill /F /T /PID $p.Id
+          if (-not $ok) { throw "LLMChat.exe did not respond" }
+          Remove-Item dist\config.json, dist\chats, dist\notepad.json -Recurse -Force -ErrorAction SilentlyContinue
+          exit 0
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LLMChat-windows
+          path: dist/LLMChat.exe
+          if-no-files-found: error
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        run: gh release create "$env:GITHUB_REF_NAME" dist/LLMChat.exe --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
