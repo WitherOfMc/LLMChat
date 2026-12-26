@@ -2836,9 +2836,9 @@ function makeRow(m){
     actBtn(act, 'Edit', () => startEdit(m.id));
     actBtn(act, 'Resend', () => resendFrom(m.id));
   } else {
-    actBtn(act, 'Continue', () => continueMessage(m.id));
     actBtn(act, 'Regenerate', () => regenerateAt(m.id));
     actBtn(act, 'Best of ' + PICK_N, () => pickOfN({ targetMsg: m }));
+    actBtn(act, 'Continue', () => continueMessage(m.id));
     actBtn(act, 'Refine', () => refineMessage(m.id));
     actBtn(act, 'Edit', () => startEdit(m.id));
   }
