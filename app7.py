@@ -1365,7 +1365,7 @@ HTML = r"""<!doctype html>
 
   /* ============ left dock: saved chats + stats, mirrors the notepad ============ */
   #leftDock{display:contents}
-  #chatsResize{display:none}
+  #chatsResize,#btnChatsOpen{display:none}
   @media (min-width:821px){
     #leftDock{
       display:flex;position:absolute;top:16px;bottom:16px;left:28px;
@@ -1378,15 +1378,17 @@ HTML = r"""<!doctype html>
     #chatsResize::after{content:"";position:absolute;top:50%;left:4px;width:4px;height:48px;margin-top:-24px;border-radius:2px;background:var(--border-strong)}
     #chatsResize:hover::after,#chatsResize.dragging::after{background:var(--user)}
     body.chats-hidden #leftDock #chatsPanel{display:none}
+    /* small tab that brings the hidden chat list back */
+    body.chats-hidden #btnChatsOpen{display:flex;flex:none;align-self:flex-start;align-items:center;gap:8px;writing-mode:vertical-rl;width:34px;margin-right:8px;padding:12px 0;font-size:12px;font-weight:600;border-radius:12px}
     body.chats-hidden #chatsResize{order:1}   /* moves to the right edge of the index */
-    body.chats-hidden #leftDock{--rail:clamp(140px, var(--rail-w, 180px), max(180px, var(--margin) - 60px))}
+    body.chats-hidden #leftDock{--rail:clamp(140px, var(--rail-w, 180px), max(180px, var(--margin) - 102px))}
     #btnChats.active{border-color:var(--user);color:var(--user)}
     .toast{left:50%}
   }
   /* smaller windows: give everything its own column so nothing covers messages */
   @media (min-width:821px) and (max-width:1819px){
     #leftDock{position:static;flex:none;margin:12px 0 12px 12px;--rail:clamp(140px, var(--rail-w, 140px), max(140px, 100vw - 1016px))}
-    body.chats-hidden #leftDock{--rail:clamp(140px, var(--rail-w, 140px), max(140px, 100vw - 804px))}
+    body.chats-hidden #leftDock{--rail:clamp(140px, var(--rail-w, 140px), max(140px, 100vw - 846px))}
     #leftDock #chatsPanel{--max:max(200px, calc(100vw - 800px - var(--rail)));width:min(var(--chats-w, 220px), var(--max))}
   }
   @media (max-width:820px){
@@ -1474,6 +1476,7 @@ HTML = r"""<!doctype html>
 
 <div id="workarea">
 <div id="leftDock">
+<button type="button" id="btnChatsOpen" title="Show saved chats (Ctrl/Cmd+B)"><span aria-hidden="true">☰</span>Open chats</button>
 <aside id="chatsPanel">
   <div class="side-head"><h2>Chats</h2><button id="btnChatsClose" class="subtle">Close</button></div>
   <div class="side-body">
@@ -3525,6 +3528,7 @@ $('btnChats').onclick = () => {
   p.classList.toggle('open');
   if (p.classList.contains('open')) loadChatList();
 };
+$('btnChatsOpen').onclick = () => setChatsHidden(false);
 $('btnChatsClose').onclick = () => {
   if (isNarrow()) $('chatsPanel').classList.remove('open');
   else setChatsHidden(true);
