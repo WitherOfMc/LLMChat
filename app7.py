@@ -91,10 +91,13 @@ Organising:
   - every chat can have one folder and any number of tags ("Organize" on the chat),
     and the list can be filtered by both
 
-Thinking switch:
-  - the button next to the message box sends {"thinking": {"type": "enabled"}} or
-    "disabled" for the active profile; until it is used nothing is sent and the
-    server decides
+Thinking:
+  - the menu next to the message box sets it per profile: Auto sends nothing (the
+    server decides; DeepSeek then thinks at high effort), Off sends
+    {"thinking": {"type": "disabled"}}, Low / High / Max send "enabled" plus
+    "reasoning_effort"
+  - reasoning_content is shown in a fold-out box above the reply and saved with it;
+    it is not sent back to the API
 
 Continue:
   - "Continue" on a reply carries on where it stopped, as a new version
@@ -142,7 +145,7 @@ CHAT_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 # ----------------------------------------------------------------------------
 PROFILE_LETTERS = ("A", "B", "C")
 PROFILE_FIELDS = ("base_url", "api_key", "model", "temperature", "system_prompt",
-                  "trigger_phrases", "max_retries", "thinking")
+                  "trigger_phrases", "max_retries", "thinking", "reasoning_effort")
 
 
 def _profile_defaults(suffix: str, *, fb_base: str, fb_key: str, fb_model: str) -> dict:
@@ -156,6 +159,7 @@ def _profile_defaults(suffix: str, *, fb_base: str, fb_key: str, fb_model: str) 
         "trigger_phrases": "",
         "max_retries": 3,
         "thinking": None,       # None = send nothing, True / False = on / off
+        "reasoning_effort": None,       # "low" / "high" / "max", only sent with thinking on
     }
 
 
@@ -258,6 +262,9 @@ def sanitize_profile(body: dict, cur: dict) -> dict:
     if "thinking" in body:
         t = str(body["thinking"]).lower()
         new["thinking"] = True if t == "true" else False if t == "false" else None
+    if "reasoning_effort" in body:
+        e = body["reasoning_effort"]
+        new["reasoning_effort"] = e if e in ("low", "high", "max") else None
     if "system_prompt" in body:
         new["system_prompt"] = str(body["system_prompt"])
     if "trigger_phrases" in body:
@@ -391,10 +398,13 @@ def shorten_data_urls(value):
     return value
 
 
-def thinking_param(value) -> dict:
+def thinking_param(value, effort=None) -> dict:
     if value is None:
         return {}
-    return {"thinking": {"type": "enabled" if value else "disabled"}}
+    out = {"thinking": {"type": "enabled" if value else "disabled"}}
+    if value and effort:
+        out["reasoning_effort"] = effort
+    return out
 
 
 def build_payload(p: dict, messages, use_system: bool = True) -> dict:
@@ -409,7 +419,7 @@ def build_payload(p: dict, messages, use_system: bool = True) -> dict:
     payload = {"model": p["model"], "messages": msgs}
     if p["temperature"] is not None:
         payload["temperature"] = p["temperature"]
-    payload.update(thinking_param(p.get("thinking")))
+    payload.update(thinking_param(p.get("thinking"), p.get("reasoning_effort")))
     payload["stream"] = True
     return payload
 
@@ -655,15 +665,13 @@ async def test_connection(request: Request):
     base = (str(body.get("base_url") or "").strip().rstrip("/")) or saved["base_url"]
     key = (str(body.get("api_key") or "").strip()) or saved["api_key"]
     model = (str(body.get("model") or "").strip()) or saved["model"]
-    think = str(body.get("thinking", saved.get("thinking"))).lower()
-    think = True if think == "true" else False if think == "false" else None
     t0 = time.perf_counter()
     try:
         r = await request.app.state.client.post(
             base + "/chat/completions",
             headers=make_headers(key),
             json={"model": model, "messages": [{"role": "user", "content": "Reply with the single word: ok"}],
-                  **thinking_param(think)},
+                  **thinking_param(saved.get("thinking"), saved.get("reasoning_effort"))},
             timeout=30.0,
         )
     except httpx.HTTPError as e:
@@ -744,7 +752,7 @@ async def refine(request: Request):
         "content": f'ORIGINAL:\n"""\n{original}\n"""\n\nINSTRUCTION: {instruction}',
     })
 
-    payload = {"model": p["model"], "messages": msgs, "stream": True, **thinking_param(p.get("thinking"))}
+    payload = {"model": p["model"], "messages": msgs, "stream": True, **thinking_param(p.get("thinking"), p.get("reasoning_effort"))}
     if p["temperature"] is not None:
         payload["temperature"] = p["temperature"]
 
@@ -1561,9 +1569,11 @@ HTML = r"""<!doctype html>
   .att img{max-width:120px;max-height:90px;border-radius:5px;display:block}
   .att span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .att button{padding:0 5px;border:0;background:none;color:var(--muted);font-size:14px}
-  #btnAttach,#btnThink{flex:none;padding:10px 11px}
-  #btnThink{font-size:13px;white-space:nowrap}
-  #btnThink.on{border-color:var(--accent);color:var(--accent);font-weight:600}
+  #btnAttach,#selThink{flex:none;padding:10px 11px}
+  #selThink{width:auto;font:inherit;font-size:13px;border:1px solid var(--border);background:var(--card);color:var(--fg);border-radius:8px;cursor:pointer}
+  .reasoning{max-width:100%;border:1px solid var(--border);border-radius:10px;padding:5px 10px;margin-bottom:6px;font-size:12.5px;color:var(--muted)}
+  .reasoning summary{cursor:pointer;font-weight:600;user-select:none}
+  .reasoning div{margin-top:6px;max-height:260px;overflow-y:auto;white-space:pre-wrap;overflow-wrap:anywhere}
   body.dropping footer{outline:2px dashed var(--accent);outline-offset:-6px}
 
   /* ============ folders + tags ============ */
@@ -1804,7 +1814,13 @@ HTML = r"""<!doctype html>
   <form id="form">
     <input type="file" id="fileInput" multiple hidden>
     <button type="button" id="btnAttach" title="Attach images, PDFs or text files">📎</button>
-    <button type="button" id="btnThink">🧠 Off</button>
+    <select id="selThink">
+      <option value="auto">🧠 Auto</option>
+      <option value="off">🧠 Off</option>
+      <option value="low">🧠 Low</option>
+      <option value="high">🧠 High</option>
+      <option value="max">🧠 Max</option>
+    </select>
     <textarea id="input" rows="1" placeholder="Message… (Enter to send, Shift+Enter for newline)" autofocus></textarea>
     <button type="button" id="btnStop" style="display:none">Stop</button>
     <button type="button" id="btnMulti" title="Generate 6 replies one by one and pick the best (or reject them all)"><span class="icon">✦</span>Best of 6</button>
@@ -1841,13 +1857,6 @@ HTML = r"""<!doctype html>
       <div class="row2">
         <label>Temperature<input id="temperature" type="number" step="0.1" min="0" max="2" placeholder="default"></label>
       </div>
-      <label>Thinking
-        <select id="thinking" class="dlg-input">
-          <option value="">Not sent (server decides)</option>
-          <option value="true">On</option>
-          <option value="false">Off</option>
-        </select>
-      </label>
       <label>System prompt<textarea id="system_prompt" rows="3" placeholder="Optional"></textarea></label>
       <p class="desc" style="margin-top:6px">Use the <b>System</b> button in the header to turn the system prompt on or off without deleting it.</p>
     </fieldset>
@@ -2021,7 +2030,9 @@ function setMsgContent(m, text, meta = null){
     m.active_version = 0;
   } else {
     const idx = activeIdx(m);
+    const reasoning = m.versions[idx].reasoning;
     m.versions[idx] = withAttachments({ content: text, meta }, getAttachments(m));
+    if (reasoning) m.versions[idx].reasoning = reasoning;
   }
   delete m.content;
 }
@@ -2039,6 +2050,7 @@ function serializeVersion(v, isActive){
     ? { content: String(v.content || ''), meta: v.meta || null }
     : { content: String(v || ''), meta: null };
   if (v && typeof v === 'object') withAttachments(o, v.attachments);
+  if (v && v.reasoning) o.reasoning = v.reasoning;
   // The active version's tail is simply "the messages after it" in the flat list.
   if (!isActive && v && typeof v === 'object' && Array.isArray(v.tail)){
     o.tail = v.tail.map(serializeMsg);
@@ -2065,6 +2077,7 @@ function deserializeMsg(s){
       if (v && typeof v === 'object'){
         const o = withAttachments({ content: String(v.content || ''), meta: v.meta || null },
                                   Array.isArray(v.attachments) ? v.attachments : null);
+        if (typeof v.reasoning === 'string') o.reasoning = v.reasoning;
         if (Array.isArray(v.tail)){
           o.tail = v.tail
             .filter(x => x && (x.role === 'user' || x.role === 'assistant'))
@@ -2381,7 +2394,7 @@ function setSpeed(text){
 // ============================================================
 // Profile switching + settings form
 // ============================================================
-const FIELDS = ['base_url','model','temperature','thinking','system_prompt','trigger_phrases','max_retries'];
+const FIELDS = ['base_url','model','temperature','system_prompt','trigger_phrases','max_retries'];
 const PROFILE_LETTERS = ['A','B','C'];
 
 function paintSysToggle(){
@@ -2417,39 +2430,45 @@ function paintProfileSwitcher(){
   paintThink();
 }
 
-function paintThink(){
-  const value = activeProfile().thinking;
-  const btn = $('btnThink');
-  btn.textContent = value === true ? '🧠 On' : '🧠 Off';
-  btn.classList.toggle('on', value === true);
-  btn.title = value === true ? 'Thinking is on — click to turn it off'
-    : value === false ? 'Thinking is off — click to turn it on'
-    : 'Thinking is not being set, so the server decides — click to turn it on';
+function thinkMode(){
+  const p = activeProfile();
+  if (p.thinking === false) return 'off';
+  if (p.thinking === true) return p.reasoning_effort || 'high';
+  return 'auto';
 }
 
-async function toggleThinking(){
+function paintThink(){
+  const sel = $('selThink');
+  sel.value = thinkMode();
+  sel.title = sel.value === 'auto'
+    ? 'Thinking: nothing is sent, the server decides (DeepSeek: on, high effort)'
+    : sel.value === 'off' ? 'Thinking is off' : 'Thinking is on, effort: ' + sel.value;
+}
+
+async function setThinking(mode){
   if (!config) return;
-  if (controller){ toast('Stop the current stream first', 'warn'); return; }
-  const next = activeProfile().thinking !== true;
+  if (controller){ toast('Stop the current stream first', 'warn'); paintThink(); return; }
+  const fields = {
+    thinking: mode === 'auto' ? null : mode !== 'off',
+    reasoning_effort: mode === 'auto' || mode === 'off' ? null : mode,
+  };
   try {
     const res = await fetch('/api/config', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ profile: config.active_profile, fields: { thinking: next } }),
+      body: JSON.stringify({ profile: config.active_profile, fields }),
     });
     const c = await res.json();
     if (!res.ok) throw new Error(c.error || res.status);
     config = c;
-    paintThink();
-    fillForm();
-    logEvent('info', 'Thinking ' + (next ? 'on' : 'off') + ' (profile ' + config.active_profile + ')');
-    toast('Thinking ' + (next ? 'on' : 'off'), next ? 'success' : 'info', 1600);
+    logEvent('info', 'Thinking: ' + mode + ' (profile ' + config.active_profile + ')');
   } catch (e){
-    logEvent('error', 'Thinking switch failed: ' + e.message);
+    logEvent('error', 'Changing thinking failed: ' + e.message);
     toast('Could not change thinking', 'error');
   }
+  paintThink();
 }
-$('btnThink').onclick = toggleThinking;
+$('selThink').onchange = e => setThinking(e.target.value);
 
 function fillForm(){
   if (!config) return;
@@ -2605,8 +2624,7 @@ $('btnTest').onclick = async () => {
         profile: b.profile,
         base_url: b.base_url,
         api_key: b.api_key || '',
-        model: b.model,
-        thinking: b.thinking
+        model: b.model
       })
     });
     const r = await res.json();
@@ -2705,10 +2723,27 @@ function actBtn(parent, label, fn, cls){
   return b;
 }
 
+// Fold-out box with the model's reasoning, between the label and the reply.
+function paintReasoning(row, text){
+  let box = row.querySelector('.reasoning');
+  if (!text){ if (box) box.remove(); return null; }
+  if (!box){
+    box = document.createElement('details');
+    box.className = 'reasoning';
+    box.append(document.createElement('summary'), document.createElement('div'));
+    box.firstChild.textContent = 'Thinking';
+    row.querySelector('.msg-label').after(box);
+  }
+  box.lastChild.textContent = text;
+  return box;
+}
+
 function updateRowHeader(row, m){
   const label = row.querySelector('.msg-label');
   if (!label) return;
   label.innerHTML = '';
+  const version = m.versions && m.versions.length ? m.versions[activeIdx(m)] : null;
+  paintReasoning(row, (version && version.reasoning) || '');
   
   const textSpan = document.createElement('span');
   textSpan.textContent = m.role === 'user' ? 'You' : 'Assistant';
@@ -4223,7 +4258,7 @@ async function generate(opts = {}){
 
   logEvent('request', 'Streaming request (profile ' + config.active_profile + ', system prompt ' + (sysEnabled() ? 'on' : 'off') + ')', { messages: reqMsgs.length, estSent: sentEst });
 
-  let full = '', note = '', pending = false, thought = 0;
+  let full = '', note = '', pending = false, thought = '';
   let tStart = performance.now(), tFirst = 0, count = 0, retries = 0, lastPhrase = '';
   let loggedFirst = false;
   let realSent = null, realRecv = null;
@@ -4252,6 +4287,12 @@ async function generate(opts = {}){
     pending = false;
     const stick = nearBottom();
     el.innerHTML = full ? md(full) : (note ? '<em>' + esc(note) + '</em>' : '');
+    const box = paintReasoning(row, thought);
+    if (box && !box.dataset.done){
+      box.open = !full;                      // open while thinking, folds up for the answer
+      if (full) box.dataset.done = '1';
+      else box.lastChild.scrollTop = box.lastChild.scrollHeight;
+    }
     if (stick) scrollDown();
     const t = tps();
     const ttft = tFirst ? ((tFirst - tStart) / 1000).toFixed(2) + 's' : '—';
@@ -4261,7 +4302,7 @@ async function generate(opts = {}){
     updateRailLive();
     updateTOC();
   };
-  const schedule = () => { if (!pending){ pending = true; requestAnimationFrame(paint); } };
+  const schedule = () => { if (!pending){ pending = true; requestAnimationFrame(() => { if (pending) paint(); }); } };
 
   controller = new AbortController();
   setBusy(true);
@@ -4297,7 +4338,7 @@ async function generate(opts = {}){
         }
         if (j.retry){
           retries = j.retry.attempt; lastPhrase = j.retry.phrase;
-          full = ''; count = 0; tFirst = 0; tStart = performance.now(); loggedFirst = false;
+          full = ''; thought = ''; count = 0; tFirst = 0; tStart = performance.now(); loggedFirst = false;
           note = 'Retrying (' + j.retry.attempt + '/' + j.retry.max + ') – response started with "' + j.retry.phrase + '"';
           setHint(note, '');
           logEvent('retry', 'Retry ' + j.retry.attempt + '/' + j.retry.max + ' – matched "' + j.retry.phrase + '"');
@@ -4315,8 +4356,8 @@ async function generate(opts = {}){
         const delta = j.choices && j.choices[0] && j.choices[0].delta;
         const reasoning = delta && (delta.reasoning_content || delta.reasoning);
         if (typeof reasoning === 'string' && reasoning && !full){
-          thought += reasoning.length;
-          note = 'Thinking… (' + thought.toLocaleString() + ' characters)';
+          thought += reasoning;
+          note = 'Thinking…';
           schedule();
         }
         if (delta && delta.content){
@@ -4357,6 +4398,8 @@ async function generate(opts = {}){
       const finalRecv = realRecv !== null ? realRecv : count;
 
       setMsgContent(m, full, { tokens: count, duration, ttft });
+      if (thought) m.versions[activeIdx(m)].reasoning = thought;
+      else delete m.versions[activeIdx(m)].reasoning;
       updateRowHeader(row, m);
 
       setRail({
@@ -4443,7 +4486,7 @@ function candChoosable(c){
 }
 
 function newCandidate(i){
-  return { i, status: 'queued', text: '', count: 0, tStart: 0, tFirst: 0, duration: 0, ttft: 0,
+  return { i, status: 'queued', text: '', reasoning: '', count: 0, tStart: 0, tFirst: 0, duration: 0, ttft: 0,
            error: '', dirty: true, el: null, body: null, chip: null, stats: null, btn: null };
 }
 
@@ -4509,6 +4552,8 @@ function paintPickCard(c){
     const stick = c.body.scrollHeight - c.body.scrollTop - c.body.clientHeight < 40;
     c.body.innerHTML = md(c.text);
     if (gen && stick) c.body.scrollTop = c.body.scrollHeight;
+  } else if (gen && c.reasoning){
+    c.body.innerHTML = '<div class="pick-note">Thinking…</div>';
   } else if (gen){
     c.body.innerHTML = '<div class="shimmer"></div><div class="shimmer w80"></div><div class="shimmer w60"></div>';
   } else if (c.status === 'failed'){
@@ -4565,7 +4610,7 @@ function schedulePickPaint(sess){
 }
 
 async function streamPickCandidate(sess, c){
-  c.status = 'generating'; c.text = ''; c.count = 0; c.error = '';
+  c.status = 'generating'; c.reasoning = ''; c.text = ''; c.count = 0; c.error = '';
   c.tStart = performance.now(); c.tFirst = 0; c.dirty = true;
   sess.cur = c;
   const ctl = new AbortController();
@@ -4595,7 +4640,7 @@ async function streamPickCandidate(sess, c){
         if (data === '[DONE]') break outer;
         let j; try { j = JSON.parse(data) } catch { continue }
         if (j.retry){
-          c.text = ''; c.count = 0; c.tFirst = 0; c.tStart = performance.now(); c.dirty = true;
+          c.text = ''; c.reasoning = ''; c.count = 0; c.tFirst = 0; c.tStart = performance.now(); c.dirty = true;
           logEvent('retry', 'Candidate ' + (c.i + 1) + ': retry ' + j.retry.attempt + '/' + j.retry.max + ' – matched "' + j.retry.phrase + '"');
           schedulePickPaint(sess);
           continue;
@@ -4605,6 +4650,11 @@ async function streamPickCandidate(sess, c){
           continue;
         }
         const delta = j.choices && j.choices[0] && j.choices[0].delta;
+        const reasoning = delta && (delta.reasoning_content || delta.reasoning);
+        if (typeof reasoning === 'string' && reasoning){
+          c.reasoning += reasoning; c.dirty = true;
+          schedulePickPaint(sess);
+        }
         if (delta && delta.content){
           if (!c.tFirst) c.tFirst = performance.now();
           c.text += delta.content; c.count++; c.dirty = true;
@@ -4693,7 +4743,11 @@ function applyPick(sess, k){
   const c = sess.cands[k];
   const keep = $('pickKeep').checked;
   const included = sess.cands.filter(x => x === c || (keep && x.status === 'done' && x.text.trim()));
-  const toVersion = x => ({ content: x.text, meta: { tokens: x.count, duration: x.duration, ttft: x.ttft } });
+  const toVersion = x => {
+    const v = { content: x.text, meta: { tokens: x.count, duration: x.duration, ttft: x.ttft } };
+    if (x.reasoning) v.reasoning = x.reasoning;
+    return v;
+  };
   const chosenPos = included.indexOf(c);
   let m;
   if (sess.target){
@@ -5123,10 +5177,12 @@ async function continueMessage(id){
     const full = joinContinuation(base, more);
     if (full !== base){
       const old = m.versions[activeIdx(m)].meta || {};
+      const reasoning = m.versions[activeIdx(m)].reasoning;
       addRefinedVersion(m, full);              // the shorter reply stays available with ‹ ›
       const meta = { tokens: (old.tokens || 0) + count, duration: (old.duration || 0) + duration,
                      ttft: old.ttft || (tFirst ? tFirst - tStart : 0) };
       m.versions[activeIdx(m)].meta = meta;
+      if (reasoning) m.versions[activeIdx(m)].reasoning = reasoning;
       updateRowHeader(row, m);
       showRowMeta(m, meta.tokens, meta.duration, meta.ttft);
       scheduleSave();
