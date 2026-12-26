@@ -126,7 +126,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 
 # Data lives next to the script, or next to the .exe when packaged (PyInstaller
 # unpacks the code into a temporary folder that is deleted on exit).
@@ -136,6 +136,9 @@ CONFIG_PATH = Path(os.getenv("LLM_CONFIG") or APP_DIR / "config.json")
 CHATS_DIR = Path(os.getenv("LLM_CHATS_DIR") or APP_DIR / "chats")
 
 NOTEPAD_PATH = Path(os.getenv("LLM_NOTEPAD") or APP_DIR / "notepad.json")
+
+# Bundled into the .exe (see build.yml), so it is looked up beside the code.
+ICON_PATH = Path(__file__).resolve().parent / "icon.ico"
 
 CHAT_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
@@ -633,6 +636,13 @@ async def index():
     return HTML
 
 
+@app.get("/favicon.ico")
+async def favicon():
+    if not ICON_PATH.is_file():
+        return Response(status_code=404)
+    return FileResponse(ICON_PATH, media_type="image/x-icon")
+
+
 @app.get("/api/config")
 async def get_config(request: Request):
     return JSONResponse(public_view(request.app.state.cfg))
@@ -1107,6 +1117,7 @@ HTML = r"""<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>LLM Chat</title>
+<link rel="icon" href="/favicon.ico" type="image/x-icon">
 <style>
   :root{
     --bg:#fff;--fg:#1c1c1e;--fg-soft:#374151;--muted:#6b7280;--muted-soft:#9ca3af;

@@ -23,7 +23,7 @@ jobs:
         run: pip install -r requirements.txt pyinstaller
 
       - name: Build
-        run: pyinstaller --onefile --name LLMChat --icon icon.ico --collect-submodules uvicorn app7.py
+        run: pyinstaller --onefile --name LLMChat --icon icon.ico --add-data "icon.ico:." --collect-submodules uvicorn app7.py
 
       - name: Check that the exe starts
         shell: pwsh
@@ -32,7 +32,7 @@ jobs:
           $ok = $false
           foreach ($i in 1..30) {
             Start-Sleep 1
-            try { Invoke-WebRequest http://127.0.0.1:8000 -UseBasicParsing | Out-Null; $ok = $true; break } catch {}
+            try { Invoke-WebRequest http://127.0.0.1:8000/favicon.ico -UseBasicParsing | Out-Null; $ok = $true; break } catch {}
           }
           taskkill /F /T /PID $p.Id
           if (-not $ok) { throw "LLMChat.exe did not respond" }
