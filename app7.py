@@ -21,7 +21,7 @@ Optional env vars (first-run defaults / to relocate files):
     LLM_BASE_URL, LLM_API_KEY, LLM_MODEL,
     LLM_BASE_URL_B, LLM_API_KEY_B, LLM_MODEL_B,
     LLM_BASE_URL_C, LLM_API_KEY_C, LLM_MODEL_C,
-    LLM_CONFIG (path to json file), LLM_CHATS_DIR, LLM_NOTEPAD, LLM_PROMPTS, HOST, PORT
+    LLM_CONFIG (path to json file), LLM_CHATS_DIR, LLM_NOTEPAD, HOST, PORT
 
 Chat features:
   - GREETING STARTER (new chat screen): paste a character profile into a box and
@@ -91,9 +91,10 @@ Organising:
   - every chat can have one folder and any number of tags ("Organize" on the chat),
     and the list can be filtered by both
 
-Prompt library:
-  - save prompts you reuse to prompts.json, then insert them into the message box
-    or use one as the active profile's system prompt
+Thinking switch:
+  - the button next to the message box sends {"thinking": {"type": "enabled"}} or
+    "disabled" for the active profile; until it is used nothing is sent and the
+    server decides
 
 Continue:
   - "Continue" on a reply carries on where it stopped, as a new version
@@ -132,7 +133,6 @@ CONFIG_PATH = Path(os.getenv("LLM_CONFIG") or APP_DIR / "config.json")
 CHATS_DIR = Path(os.getenv("LLM_CHATS_DIR") or APP_DIR / "chats")
 
 NOTEPAD_PATH = Path(os.getenv("LLM_NOTEPAD") or APP_DIR / "notepad.json")
-PROMPTS_PATH = Path(os.getenv("LLM_PROMPTS") or APP_DIR / "prompts.json")
 
 CHAT_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
@@ -142,7 +142,7 @@ CHAT_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 # ----------------------------------------------------------------------------
 PROFILE_LETTERS = ("A", "B", "C")
 PROFILE_FIELDS = ("base_url", "api_key", "model", "temperature", "system_prompt",
-                  "trigger_phrases", "max_retries")
+                  "trigger_phrases", "max_retries", "thinking")
 
 
 def _profile_defaults(suffix: str, *, fb_base: str, fb_key: str, fb_model: str) -> dict:
@@ -155,6 +155,7 @@ def _profile_defaults(suffix: str, *, fb_base: str, fb_key: str, fb_model: str) 
         "system_prompt": "",
         "trigger_phrases": "",
         "max_retries": 3,
+        "thinking": None,       # None = send nothing, True / False = on / off
     }
 
 
@@ -254,6 +255,9 @@ def sanitize_profile(body: dict, cur: dict) -> dict:
             new["temperature"] = None if t in (None, "") else max(0.0, min(2.0, float(t)))
         except (TypeError, ValueError):
             new["temperature"] = None
+    if "thinking" in body:
+        t = str(body["thinking"]).lower()
+        new["thinking"] = True if t == "true" else False if t == "false" else None
     if "system_prompt" in body:
         new["system_prompt"] = str(body["system_prompt"])
     if "trigger_phrases" in body:
@@ -387,6 +391,12 @@ def shorten_data_urls(value):
     return value
 
 
+def thinking_param(value) -> dict:
+    if value is None:
+        return {}
+    return {"thinking": {"type": "enabled" if value else "disabled"}}
+
+
 def build_payload(p: dict, messages, use_system: bool = True) -> dict:
     msgs = []
     for m in messages if isinstance(messages, list) else []:
@@ -399,6 +409,7 @@ def build_payload(p: dict, messages, use_system: bool = True) -> dict:
     payload = {"model": p["model"], "messages": msgs}
     if p["temperature"] is not None:
         payload["temperature"] = p["temperature"]
+    payload.update(thinking_param(p.get("thinking")))
     payload["stream"] = True
     return payload
 
@@ -562,6 +573,14 @@ def delta_text(data: str) -> str:
         return ""
 
 
+def has_reasoning(data: str) -> bool:
+    try:
+        d = json.loads(data)["choices"][0]["delta"]
+        return bool(d.get("reasoning_content") or d.get("reasoning")) and not d.get("content")
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        return False
+
+
 def err_message(r: httpx.Response) -> str:
     try:
         j = r.json()
@@ -636,12 +655,15 @@ async def test_connection(request: Request):
     base = (str(body.get("base_url") or "").strip().rstrip("/")) or saved["base_url"]
     key = (str(body.get("api_key") or "").strip()) or saved["api_key"]
     model = (str(body.get("model") or "").strip()) or saved["model"]
+    think = str(body.get("thinking", saved.get("thinking"))).lower()
+    think = True if think == "true" else False if think == "false" else None
     t0 = time.perf_counter()
     try:
         r = await request.app.state.client.post(
             base + "/chat/completions",
             headers=make_headers(key),
-            json={"model": model, "messages": [{"role": "user", "content": "Reply with the single word: ok"}]},
+            json={"model": model, "messages": [{"role": "user", "content": "Reply with the single word: ok"}],
+                  **thinking_param(think)},
             timeout=30.0,
         )
     except httpx.HTTPError as e:
@@ -722,7 +744,7 @@ async def refine(request: Request):
         "content": f'ORIGINAL:\n"""\n{original}\n"""\n\nINSTRUCTION: {instruction}',
     })
 
-    payload = {"model": p["model"], "messages": msgs, "stream": True}
+    payload = {"model": p["model"], "messages": msgs, "stream": True, **thinking_param(p.get("thinking"))}
     if p["temperature"] is not None:
         payload["temperature"] = p["temperature"]
 
@@ -1002,53 +1024,6 @@ async def put_notepad(request: Request):
     return JSONResponse({"ok": True})
 
 
-# ----------------------------------------------------------------------------
-# Prompt library
-# ----------------------------------------------------------------------------
-def clean_prompts(raw) -> list:
-    if not isinstance(raw, list):
-        raise ValueError("prompts must be a list")
-    out = []
-    for p in raw:
-        if not isinstance(p, dict) or not valid_id(str(p.get("id") or "")):
-            raise ValueError("prompt has an unexpected format")
-        out.append({
-            "id": str(p["id"]),
-            "title": str(p.get("title") or "Untitled")[:200],
-            "text": str(p.get("text") or ""),
-        })
-    return out
-
-
-@app.get("/api/prompts")
-async def get_prompts():
-    try:
-        data = json.loads(PROMPTS_PATH.read_text("utf-8"))
-        return JSONResponse({"prompts": clean_prompts(data.get("prompts") if isinstance(data, dict) else None)})
-    except FileNotFoundError:
-        return JSONResponse({"prompts": []})
-    except (OSError, ValueError) as e:
-        return JSONResponse({"error": f"Could not read {PROMPTS_PATH}: {e}"}, status_code=500)
-
-
-@app.put("/api/prompts")
-async def put_prompts(request: Request):
-    try:
-        body = await request.json()
-        prompts = clean_prompts(body.get("prompts") if isinstance(body, dict) else None)
-    except ValueError as e:
-        return JSONResponse({"error": str(e)}, status_code=400)
-    async with request.app.state.lock:
-        try:
-            PROMPTS_PATH.parent.mkdir(parents=True, exist_ok=True)
-            tmp = PROMPTS_PATH.with_name(PROMPTS_PATH.name + ".tmp")
-            tmp.write_text(json.dumps({"prompts": prompts}, indent=2), "utf-8")
-            os.replace(tmp, PROMPTS_PATH)
-        except (OSError, UnicodeError) as e:
-            return JSONResponse({"error": f"Could not write prompts: {e}"}, status_code=500)
-    return JSONResponse({"prompts": prompts})
-
-
 @app.post("/api/chat")
 async def chat(request: Request):
     body = await request.json()
@@ -1080,8 +1055,11 @@ async def chat(request: Request):
                         if not deciding:
                             yield line + "\n\n"
                             continue
-                        held.append(line)
                         data = line[5:].strip()
+                        if not text and has_reasoning(data):
+                            yield line + "\n\n"
+                            continue
+                        held.append(line)
                         final = data == "[DONE]"
                         if not final:
                             text += delta_text(data)
@@ -1583,7 +1561,9 @@ HTML = r"""<!doctype html>
   .att img{max-width:120px;max-height:90px;border-radius:5px;display:block}
   .att span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .att button{padding:0 5px;border:0;background:none;color:var(--muted);font-size:14px}
-  #btnAttach,#btnPrompts{flex:none;padding:10px 11px}
+  #btnAttach,#btnThink{flex:none;padding:10px 11px}
+  #btnThink{font-size:13px;white-space:nowrap}
+  #btnThink.on{border-color:var(--accent);color:var(--accent);font-weight:600}
   body.dropping footer{outline:2px dashed var(--accent);outline-offset:-6px}
 
   /* ============ folders + tags ============ */
@@ -1596,17 +1576,10 @@ HTML = r"""<!doctype html>
   button.tag.on:hover:not(:disabled){background:var(--user);color:#fff}
   .chat-labels{display:flex;flex-wrap:wrap;gap:4px;margin-top:5px}
 
-  /* ============ organize + prompt library dialogs ============ */
+  /* ============ organize dialog ============ */
   .modal .card.small{width:min(520px,100%)}
   .dlg-input{width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg);color:var(--fg);font:inherit;font-size:13px}
   .dlg-actions{display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end;margin-top:12px}
-  .prompt-item{border:1px solid var(--border);border-radius:10px;padding:10px;margin-bottom:8px}
-  .prompt-item b{display:block;font-size:13px}
-  .prompt-item p{margin:4px 0 0;font-size:12px;color:var(--muted);white-space:pre-wrap;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
-  .prompt-item .dlg-actions{margin-top:8px}
-  .prompt-item button{font-size:12px;padding:3px 9px}
-  #promptForm{border-top:1px solid var(--border);margin-top:4px;padding-top:4px}
-
   /* ============ responsive ============ */
   @media (max-width:960px){
     .prof-meta{display:none}
@@ -1831,7 +1804,7 @@ HTML = r"""<!doctype html>
   <form id="form">
     <input type="file" id="fileInput" multiple hidden>
     <button type="button" id="btnAttach" title="Attach images, PDFs or text files">📎</button>
-    <button type="button" id="btnPrompts" title="Prompt library">📚</button>
+    <button type="button" id="btnThink">🧠 Off</button>
     <textarea id="input" rows="1" placeholder="Message… (Enter to send, Shift+Enter for newline)" autofocus></textarea>
     <button type="button" id="btnStop" style="display:none">Stop</button>
     <button type="button" id="btnMulti" title="Generate 6 replies one by one and pick the best (or reject them all)"><span class="icon">✦</span>Best of 6</button>
@@ -1868,6 +1841,13 @@ HTML = r"""<!doctype html>
       <div class="row2">
         <label>Temperature<input id="temperature" type="number" step="0.1" min="0" max="2" placeholder="default"></label>
       </div>
+      <label>Thinking
+        <select id="thinking" class="dlg-input">
+          <option value="">Not sent (server decides)</option>
+          <option value="true">On</option>
+          <option value="false">Off</option>
+        </select>
+      </label>
       <label>System prompt<textarea id="system_prompt" rows="3" placeholder="Optional"></textarea></label>
       <p class="desc" style="margin-top:6px">Use the <b>System</b> button in the header to turn the system prompt on or off without deleting it.</p>
     </fieldset>
@@ -1945,23 +1925,6 @@ HTML = r"""<!doctype html>
       <datalist id="folderList"></datalist>
       <label>Tags (separate with commas)<input id="orgTags" class="dlg-input" placeholder="work, ideas" autocomplete="off"></label>
       <div class="dlg-actions"><button id="orgSave" class="primary">Save</button></div>
-    </div>
-  </div>
-</div>
-
-<div class="modal" id="promptModal">
-  <div class="card small">
-    <div class="mhead"><h2>Prompt library</h2><button id="promptClose" class="subtle">Close</button></div>
-    <div class="mbody">
-      <div id="promptList"></div>
-      <div id="promptForm">
-        <label>Name<input id="promptTitle" class="dlg-input" maxlength="200" placeholder="e.g. Proofreader" autocomplete="off"></label>
-        <label>Prompt<textarea id="promptText" class="dlg-input" rows="4" placeholder="Write or paste the prompt"></textarea></label>
-        <div class="dlg-actions">
-          <button id="promptCancel" type="button">Clear</button>
-          <button id="promptSave" type="button" class="primary">Save prompt</button>
-        </div>
-      </div>
     </div>
   </div>
 </div>
@@ -2418,7 +2381,7 @@ function setSpeed(text){
 // ============================================================
 // Profile switching + settings form
 // ============================================================
-const FIELDS = ['base_url','model','temperature','system_prompt','trigger_phrases','max_retries'];
+const FIELDS = ['base_url','model','temperature','thinking','system_prompt','trigger_phrases','max_retries'];
 const PROFILE_LETTERS = ['A','B','C'];
 
 function paintSysToggle(){
@@ -2451,7 +2414,42 @@ function paintProfileSwitcher(){
   }
   $('profMeta').textContent = bits.join(' · ');
   paintSysToggle();
+  paintThink();
 }
+
+function paintThink(){
+  const value = activeProfile().thinking;
+  const btn = $('btnThink');
+  btn.textContent = value === true ? '🧠 On' : '🧠 Off';
+  btn.classList.toggle('on', value === true);
+  btn.title = value === true ? 'Thinking is on — click to turn it off'
+    : value === false ? 'Thinking is off — click to turn it on'
+    : 'Thinking is not being set, so the server decides — click to turn it on';
+}
+
+async function toggleThinking(){
+  if (!config) return;
+  if (controller){ toast('Stop the current stream first', 'warn'); return; }
+  const next = activeProfile().thinking !== true;
+  try {
+    const res = await fetch('/api/config', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ profile: config.active_profile, fields: { thinking: next } }),
+    });
+    const c = await res.json();
+    if (!res.ok) throw new Error(c.error || res.status);
+    config = c;
+    paintThink();
+    fillForm();
+    logEvent('info', 'Thinking ' + (next ? 'on' : 'off') + ' (profile ' + config.active_profile + ')');
+    toast('Thinking ' + (next ? 'on' : 'off'), next ? 'success' : 'info', 1600);
+  } catch (e){
+    logEvent('error', 'Thinking switch failed: ' + e.message);
+    toast('Could not change thinking', 'error');
+  }
+}
+$('btnThink').onclick = toggleThinking;
 
 function fillForm(){
   if (!config) return;
@@ -2607,7 +2605,8 @@ $('btnTest').onclick = async () => {
         profile: b.profile,
         base_url: b.base_url,
         api_key: b.api_key || '',
-        model: b.model
+        model: b.model,
+        thinking: b.thinking
       })
     });
     const r = await res.json();
@@ -4224,7 +4223,7 @@ async function generate(opts = {}){
 
   logEvent('request', 'Streaming request (profile ' + config.active_profile + ', system prompt ' + (sysEnabled() ? 'on' : 'off') + ')', { messages: reqMsgs.length, estSent: sentEst });
 
-  let full = '', note = '', pending = false;
+  let full = '', note = '', pending = false, thought = 0;
   let tStart = performance.now(), tFirst = 0, count = 0, retries = 0, lastPhrase = '';
   let loggedFirst = false;
   let realSent = null, realRecv = null;
@@ -4314,6 +4313,12 @@ async function generate(opts = {}){
           continue;
         }
         const delta = j.choices && j.choices[0] && j.choices[0].delta;
+        const reasoning = delta && (delta.reasoning_content || delta.reasoning);
+        if (typeof reasoning === 'string' && reasoning && !full){
+          thought += reasoning.length;
+          note = 'Thinking… (' + thought.toLocaleString() + ' characters)';
+          schedule();
+        }
         if (delta && delta.content){
           if (!tFirst){ tFirst = performance.now(); setStatus('ok', 'Connected'); }
           if (!loggedFirst){
@@ -5203,130 +5208,6 @@ for (const id of ['orgFolder', 'orgTags']){
 }
 
 // ============================================================
-// Prompt library (saved to prompts.json)
-// ============================================================
-let prompts = [];
-let editingPrompt = null;
-
-function resetPromptForm(){
-  editingPrompt = null;
-  $('promptTitle').value = '';
-  $('promptText').value = '';
-  $('promptSave').textContent = 'Save prompt';
-}
-
-async function storePrompts(next){
-  try {
-    const res = await fetch('/api/prompts', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompts: next }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || res.status);
-    prompts = data.prompts;
-    renderPrompts();
-    return true;
-  } catch (e){
-    logEvent('error', 'Saving prompts failed: ' + e.message);
-    toast('Could not save prompts', 'error');
-    return false;
-  }
-}
-
-async function useAsSystemPrompt(p){
-  const old = (activeProfile().system_prompt || '').trim();
-  if (old && old !== p.text.trim() &&
-      !confirm('Replace the system prompt of profile ' + config.active_profile + '?')) return;
-  if (controller){ toast('Stop the current stream first', 'warn'); return; }
-  try {
-    const res = await fetch('/api/config', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ profile: config.active_profile, fields: { system_prompt: p.text }, system_prompt_enabled: true }),
-    });
-    const c = await res.json();
-    if (!res.ok) throw new Error(c.error || res.status);
-    config = c;
-    paintProfileSwitcher();
-    fillForm();
-    refreshIdleRail();
-    $('promptModal').classList.remove('open');
-    toast('System prompt set for profile ' + config.active_profile, 'success');
-  } catch (e){
-    logEvent('error', 'Could not set system prompt: ' + e.message);
-    toast('Could not set system prompt', 'error');
-  }
-}
-
-function renderPrompts(){
-  const list = $('promptList');
-  list.replaceChildren();
-  if (!prompts.length){
-    list.innerHTML = '<div class="empty">No saved prompts yet. Add one below.</div>';
-    return;
-  }
-  for (const p of prompts){
-    const item = document.createElement('div');
-    item.className = 'prompt-item';
-    const title = document.createElement('b');
-    title.textContent = p.title;
-    const text = document.createElement('p');
-    text.textContent = p.text;
-    const bar = document.createElement('div');
-    bar.className = 'dlg-actions';
-    actBtn(bar, 'Insert', () => {
-      input.value = input.value ? input.value + '\n' + p.text : p.text;
-      input.dispatchEvent(new Event('input'));
-      $('promptModal').classList.remove('open');
-      input.focus();
-    }, 'primary');
-    actBtn(bar, 'Use as system prompt', () => useAsSystemPrompt(p));
-    actBtn(bar, 'Edit', () => {
-      editingPrompt = p.id;
-      $('promptTitle').value = p.title;
-      $('promptText').value = p.text;
-      $('promptSave').textContent = 'Save changes';
-      $('promptText').focus();
-    });
-    actBtn(bar, 'Delete', () => {
-      if (!confirm('Delete the prompt "' + p.title + '"?')) return;
-      if (editingPrompt === p.id) resetPromptForm();
-      storePrompts(prompts.filter(x => x.id !== p.id));
-    });
-    item.append(title, text, bar);
-    list.appendChild(item);
-  }
-}
-
-$('btnPrompts').onclick = async () => {
-  try {
-    const res = await fetch('/api/prompts');
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || res.status);
-    prompts = data.prompts;
-  } catch (e){
-    logEvent('error', 'Could not load prompts: ' + e.message);
-    toast('Could not load prompts', 'error');
-    return;                        // never overwrite a library we could not read
-  }
-  resetPromptForm();
-  $('promptText').value = input.value.trim();   // easy way to save what you just typed
-  renderPrompts();
-  $('promptModal').classList.add('open');
-};
-$('promptSave').onclick = async () => {
-  const text = $('promptText').value;
-  if (!text.trim()){ $('promptText').focus(); return; }
-  const title = $('promptTitle').value.trim() || text.trim().replace(/\s+/g, ' ').slice(0, 40);
-  const item = { id: editingPrompt || genId(), title, text };
-  const next = editingPrompt ? prompts.map(p => p.id === editingPrompt ? item : p) : [...prompts, item];
-  if (await storePrompts(next)){ resetPromptForm(); toast('Prompt saved', 'success', 1500); }
-};
-$('promptCancel').onclick = resetPromptForm;
-$('promptClose').onclick = () => $('promptModal').classList.remove('open');
-
-// ============================================================
 // Keyboard shortcuts
 // ============================================================
 // Typing in the picker's instruction box: Enter = generate again, Esc = leave the box.
@@ -5357,7 +5238,7 @@ document.addEventListener('keydown', e => {
     return;
   }
   if (e.key === 'Escape'){
-    for (const id of ['modal', 'orgModal', 'promptModal']){
+    for (const id of ['modal', 'orgModal']){
       if ($(id).classList.contains('open')){ $(id).classList.remove('open'); return; }
     }
   }

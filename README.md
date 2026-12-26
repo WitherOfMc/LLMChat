@@ -4,7 +4,7 @@ A local chat app for OpenAI-compatible APIs, with saved chats and a five-page no
 
 - Attach images, PDFs and text files (images and PDFs need a model that can read them)
 - Organize saved chats with folders and tags
-- Keep reusable prompts in a prompt library
+- Turn the model's thinking on or off (for APIs that accept a `thinking` setting)
 - Continue a reply that stopped early
 
 ## Run from source
@@ -18,4 +18,4 @@ Open the **Actions** tab, pick the latest **Build Windows exe** run and download
 **LLMChat-windows** artifact. Pushing a tag such as `v1.0` also attaches the exe to a release.
 
 Put `LLMChat.exe` in its own folder: `config.json` (including your API key), `chats/` and
-`notepad.json` and `prompts.json` are created next to it. Closing the console window stops the app.
+`notepad.json` are created next to it. Closing the console window stops the app.
