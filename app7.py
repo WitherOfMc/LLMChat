@@ -1542,17 +1542,18 @@ HTML = r"""<!doctype html>
     #chatsResize::after{content:"";position:absolute;top:50%;left:4px;width:4px;height:48px;margin-top:-24px;border-radius:2px;background:var(--border-strong)}
     #chatsResize:hover::after,#chatsResize.dragging::after{background:var(--user)}
     body.chats-hidden #leftDock #chatsPanel{display:none}
-    /* small tab that brings the hidden chat list back */
-    body.chats-hidden #btnChatsOpen{display:flex;flex:none;align-self:flex-start;align-items:center;gap:8px;writing-mode:vertical-rl;width:34px;margin-right:8px;padding:12px 0;font-size:12px;font-weight:600;border-radius:12px}
+    /* button in the Speed box that brings the hidden chat list back */
+    #speedBlock{position:relative}
+    body.chats-hidden #btnChatsOpen{display:block;position:absolute;right:8px;top:50%;transform:translateY(-50%);padding:3px 6px;font-size:11px;font-weight:600;white-space:nowrap}
     body.chats-hidden #chatsResize{order:1}   /* moves to the right edge of the index */
-    body.chats-hidden #leftDock{--rail:clamp(140px, var(--rail-w, 180px), max(180px, var(--margin) - 102px))}
+    body.chats-hidden #leftDock{--rail:clamp(140px, var(--rail-w, 180px), max(180px, var(--margin) - 60px))}
     #btnChats.active{border-color:var(--user);color:var(--user)}
     .toast{left:50%}
   }
   /* smaller windows: give everything its own column so nothing covers messages */
   @media (min-width:821px) and (max-width:1819px){
     #leftDock{position:static;flex:none;margin:12px 0 12px 12px;--rail:clamp(140px, var(--rail-w, 140px), max(140px, 100vw - 1016px))}
-    body.chats-hidden #leftDock{--rail:clamp(140px, var(--rail-w, 140px), max(140px, 100vw - 846px))}
+    body.chats-hidden #leftDock{--rail:clamp(140px, var(--rail-w, 140px), max(140px, 100vw - 804px))}
     #leftDock #chatsPanel{--max:max(200px, calc(100vw - 800px - var(--rail)));width:min(var(--chats-w, 220px), var(--max))}
   }
   @media (max-width:820px){
@@ -1674,7 +1675,6 @@ HTML = r"""<!doctype html>
 
 <div id="workarea">
 <div id="leftDock">
-<button type="button" id="btnChatsOpen" title="Show saved chats (Ctrl/Cmd+B)"><span aria-hidden="true">☰</span>Open chats</button>
 <aside id="chatsPanel">
   <div class="side-head"><h2>Chats</h2><button id="btnChatsClose" class="subtle">Close</button></div>
   <div class="side-body">
@@ -1690,7 +1690,8 @@ HTML = r"""<!doctype html>
 
 <aside id="statsRail" aria-label="Live generation stats & Navigation">
   <div class="rail-stats-group">
-    <div class="stat-block" title="Current token generation speed">
+    <div class="stat-block" id="speedBlock" title="Current token generation speed">
+      <button type="button" id="btnChatsOpen" title="Show saved chats (Ctrl/Cmd+B)"><span aria-hidden="true">☰</span> Open</button>
       <div class="stat-label">Speed</div>
       <div class="stat-value" id="railSpeed">—</div>
       <div class="stat-unit">tok/s</div>
