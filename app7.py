@@ -21,7 +21,7 @@ Optional env vars (first-run defaults / to relocate files):
     LLM_BASE_URL, LLM_API_KEY, LLM_MODEL,
     LLM_BASE_URL_B, LLM_API_KEY_B, LLM_MODEL_B,
     LLM_BASE_URL_C, LLM_API_KEY_C, LLM_MODEL_C,
-    LLM_CONFIG (path to json file), LLM_CHATS_DIR, LLM_NOTEPAD, HOST, PORT
+    LLM_CONFIG (path to json file), LLM_CHATS_DIR, LLM_NOTEPAD, LLM_PROMPTS, HOST, PORT
 
 Chat features:
   - GREETING STARTER (new chat screen): paste a character profile into a box and
@@ -83,6 +83,21 @@ Notepad:
   - toolbar: bold, italic, underline, strikethrough, heading, highlight,
     bulleted list, numbered list and clear formatting
 
+Attachments:
+  - add images, PDFs and text files with the paperclip button, by pasting or by
+    dropping them on the chat; images and PDFs need a model that can read them
+
+Organising:
+  - every chat can have one folder and any number of tags ("Organize" on the chat),
+    and the list can be filtered by both
+
+Prompt library:
+  - save prompts you reuse to prompts.json, then insert them into the message box
+    or use one as the active profile's system prompt
+
+Continue:
+  - "Continue" on a reply carries on where it stopped, as a new version
+
 Observability:
   - in-app console drawer logs every request/stream/retry/save/error event
   - everything also goes to the browser devtools console with colors
@@ -117,6 +132,7 @@ CONFIG_PATH = Path(os.getenv("LLM_CONFIG") or APP_DIR / "config.json")
 CHATS_DIR = Path(os.getenv("LLM_CHATS_DIR") or APP_DIR / "chats")
 
 NOTEPAD_PATH = Path(os.getenv("LLM_NOTEPAD") or APP_DIR / "notepad.json")
+PROMPTS_PATH = Path(os.getenv("LLM_PROMPTS") or APP_DIR / "prompts.json")
 
 CHAT_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
@@ -323,13 +339,61 @@ def extract_content(m: dict) -> str:
     return ""
 
 
+def extract_attachments(m: dict) -> list:
+    """Attachments of a message: on the message itself or on its active version."""
+    atts = m.get("attachments")
+    versions = m.get("versions")
+    if atts is None and isinstance(versions, list) and versions:
+        idx = int(m.get("active_version") or 0)
+        v = versions[max(0, min(len(versions) - 1, idx))]
+        if isinstance(v, dict):
+            atts = v.get("attachments")
+    if not isinstance(atts, list):
+        return []
+    return [a for a in atts if isinstance(a, dict) and isinstance(a.get("data"), str) and a["data"]]
+
+
+def wire_content(m: dict):
+    """What the API gets for one message: a string, or a list of parts if it has
+    images or PDFs. Text files are pasted into the text, so any model can read them."""
+    text = extract_content(m)
+    if m.get("role") != "user":
+        return text
+    texts = [text] if text else []
+    parts = []
+    for a in extract_attachments(m):
+        kind, data = a.get("kind"), a["data"]
+        name = str(a.get("name") or "file")
+        if kind == "text":
+            texts.append(f'<file name="{name}">\n{data}\n</file>')
+        elif kind == "image" and data.startswith("data:image/"):
+            parts.append({"type": "image_url", "image_url": {"url": data}})
+        elif kind == "pdf" and data.startswith("data:application/pdf"):
+            parts.append({"type": "file", "file": {"filename": name, "file_data": data}})
+    joined = "\n\n".join(texts)
+    if not parts:
+        return joined
+    return ([{"type": "text", "text": joined}] if joined else []) + parts
+
+
+def shorten_data_urls(value):
+    """Keep the request preview readable: cut long base64 data."""
+    if isinstance(value, dict):
+        return {k: shorten_data_urls(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [shorten_data_urls(v) for v in value]
+    if isinstance(value, str) and value.startswith("data:") and len(value) > 80:
+        return f"{value[:40]}… ({len(value) // 1024} KB of base64)"
+    return value
+
+
 def build_payload(p: dict, messages, use_system: bool = True) -> dict:
     msgs = []
     for m in messages if isinstance(messages, list) else []:
         if isinstance(m, dict) and m.get("role") in ("user", "assistant", "system"):
-            text = extract_content(m)
-            if text and not m.get("hidden", False):
-                msgs.append({"role": m["role"], "content": text})
+            content = wire_content(m)
+            if content and not m.get("hidden", False):
+                msgs.append({"role": m["role"], "content": content})
     if use_system and p["system_prompt"].strip():
         msgs.insert(0, {"role": "system", "content": p["system_prompt"]})
     payload = {"model": p["model"], "messages": msgs}
@@ -370,6 +434,20 @@ def write_chat(cid: str, data: dict) -> None:
     os.replace(tmp, p)
 
 
+def clean_folder(raw) -> str:
+    return " ".join(str(raw or "").split())[:60]
+
+
+def clean_tags(raw) -> list:
+    tags, seen = [], set()
+    for t in raw if isinstance(raw, list) else []:
+        t = " ".join(str(t).split()).lstrip("#").strip()[:40]
+        if t and t.lower() not in seen:
+            seen.add(t.lower())
+            tags.append(t)
+    return tags[:20]
+
+
 def count_message_versions(messages) -> int:
     """Count every message version in a chat, including inactive branches (tails).
 
@@ -406,6 +484,9 @@ def iter_chat_texts(messages):
             for v in versions:
                 if isinstance(v, dict):
                     yield str(v.get("content") or "")
+                    for a in v.get("attachments") or []:
+                        if isinstance(a, dict):
+                            yield str(a.get("name") or "")
                     if isinstance(v.get("tail"), list):
                         yield from iter_chat_texts(v["tail"])
                 else:
@@ -589,7 +670,7 @@ async def preview(request: Request):
             "method": "POST",
             "url": p["base_url"] + "/chat/completions",
             "headers": headers,
-            "body": build_payload(p, body.get("messages", []), use_sys),
+            "body": shorten_data_urls(build_payload(p, body.get("messages", []), use_sys)),
             "retry": {
                 "trigger_phrases": parse_phrases(p["trigger_phrases"]),
                 "max_retries": int(p["max_retries"]),
@@ -632,9 +713,9 @@ async def refine(request: Request):
 
     for m in history if isinstance(history, list) else []:
         if isinstance(m, dict) and m.get("role") in ("user", "assistant"):
-            text = extract_content(m)
-            if text and not m.get("hidden", False):
-                msgs.append({"role": m["role"], "content": text})
+            content = wire_content(m)
+            if content and not m.get("hidden", False):
+                msgs.append({"role": m["role"], "content": content})
 
     msgs.append({
         "role": "user",
@@ -678,6 +759,8 @@ def chat_preview(messages) -> str:
         if not isinstance(m, dict):
             continue
         text = " ".join(re.sub(r"[*#`]+", "", extract_content(m)[:600]).split())
+        if not text:
+            text = " ".join("📎 " + str(a.get("name") or "file") for a in extract_attachments(m))
         if text:
             who = "You: " if m.get("role") == "user" else "AI: "
             return who + text[:140] + ("…" if len(text) > 140 else "")
@@ -706,6 +789,8 @@ async def list_chats():
                     "created_at": int(data.get("created_at") or 0),
                     "message_count": len(data.get("messages") or []),
                     "preview": chat_preview(data.get("messages")),
+                    "folder": clean_folder(data.get("folder")),
+                    "tags": clean_tags(data.get("tags")),
                 }
             )
         except (OSError, ValueError, TypeError):
@@ -735,7 +820,8 @@ async def search_chats(q: str = ""):
         if not isinstance(data, dict):
             continue
         title = str(data.get("title") or "Untitled")
-        title_hit = q in title.lower()
+        labels = [clean_folder(data.get("folder")), *clean_tags(data.get("tags"))]
+        title_hit = any(q in x.lower() for x in [title, *labels])
         snippet = ""
         hits = 0
         for text in iter_chat_texts(data.get("messages")):
@@ -797,6 +883,8 @@ async def put_chat(cid: str, request: Request):
                     msg_obj["active_version"] = 0
             else:
                 msg_obj["content"] = str(m.get("content") or "")
+                if isinstance(m.get("attachments"), list):
+                    msg_obj["attachments"] = m["attachments"]
             if bool(m.get("hidden")):
                 msg_obj["hidden"] = True
             clean.append(msg_obj)
@@ -804,8 +892,10 @@ async def put_chat(cid: str, request: Request):
     now = int(time.time())
     created = now
     updated = now
+    folder, tags = "", []
     try:
         old = read_chat(cid)
+        folder, tags = clean_folder(old.get("folder")), clean_tags(old.get("tags"))
         try:
             created = int(old.get("created_at") or now)
         except (TypeError, ValueError):
@@ -829,6 +919,8 @@ async def put_chat(cid: str, request: Request):
         "title": title,
         "created_at": created,
         "updated_at": updated,
+        "folder": clean_folder(body["folder"]) if "folder" in body else folder,
+        "tags": clean_tags(body["tags"]) if "tags" in body else tags,
         "messages": clean,
     }
     try:
@@ -838,6 +930,31 @@ async def put_chat(cid: str, request: Request):
     return JSONResponse(
         {"id": cid, "title": title, "created_at": created, "updated_at": now, "message_count": len(clean)}
     )
+
+
+@app.patch("/api/chats/{cid}")
+async def organize_chat(cid: str, request: Request):
+    """Change only the folder / tags of a chat, leaving its messages alone."""
+    if not valid_id(cid):
+        return JSONResponse({"error": "Invalid chat id"}, status_code=400)
+    try:
+        body = await request.json()
+    except ValueError:
+        return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "Expected a JSON object"}, status_code=400)
+    try:
+        data = read_chat(cid)
+        if "folder" in body:
+            data["folder"] = clean_folder(body["folder"])
+        if "tags" in body:
+            data["tags"] = clean_tags(body["tags"])
+        write_chat(cid, data)
+    except FileNotFoundError:
+        return JSONResponse({"error": "Not found"}, status_code=404)
+    except (OSError, ValueError) as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
+    return JSONResponse({"ok": True})
 
 
 @app.delete("/api/chats/{cid}")
@@ -883,6 +1000,53 @@ async def put_notepad(request: Request):
         except (OSError, UnicodeError) as e:
             return JSONResponse({"error": f"Could not write notepad: {e}"}, status_code=500)
     return JSONResponse({"ok": True})
+
+
+# ----------------------------------------------------------------------------
+# Prompt library
+# ----------------------------------------------------------------------------
+def clean_prompts(raw) -> list:
+    if not isinstance(raw, list):
+        raise ValueError("prompts must be a list")
+    out = []
+    for p in raw:
+        if not isinstance(p, dict) or not valid_id(str(p.get("id") or "")):
+            raise ValueError("prompt has an unexpected format")
+        out.append({
+            "id": str(p["id"]),
+            "title": str(p.get("title") or "Untitled")[:200],
+            "text": str(p.get("text") or ""),
+        })
+    return out
+
+
+@app.get("/api/prompts")
+async def get_prompts():
+    try:
+        data = json.loads(PROMPTS_PATH.read_text("utf-8"))
+        return JSONResponse({"prompts": clean_prompts(data.get("prompts") if isinstance(data, dict) else None)})
+    except FileNotFoundError:
+        return JSONResponse({"prompts": []})
+    except (OSError, ValueError) as e:
+        return JSONResponse({"error": f"Could not read {PROMPTS_PATH}: {e}"}, status_code=500)
+
+
+@app.put("/api/prompts")
+async def put_prompts(request: Request):
+    try:
+        body = await request.json()
+        prompts = clean_prompts(body.get("prompts") if isinstance(body, dict) else None)
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    async with request.app.state.lock:
+        try:
+            PROMPTS_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp = PROMPTS_PATH.with_name(PROMPTS_PATH.name + ".tmp")
+            tmp.write_text(json.dumps({"prompts": prompts}, indent=2), "utf-8")
+            os.replace(tmp, PROMPTS_PATH)
+        except (OSError, UnicodeError) as e:
+            return JSONResponse({"error": f"Could not write prompts: {e}"}, status_code=500)
+    return JSONResponse({"prompts": prompts})
 
 
 @app.post("/api/chat")
@@ -1408,6 +1572,40 @@ HTML = r"""<!doctype html>
     #chatList .chat-item:hover .chat-actions,#chatList .chat-item:focus-within .chat-actions{opacity:1;pointer-events:auto}
   }
 
+  /* ============ attachments ============ */
+  #attachBar{max-width:820px;margin:0 auto;display:flex;flex-wrap:wrap;gap:6px}
+  #attachBar:not(:empty){margin-bottom:8px}
+  .att-list{display:flex;flex-wrap:wrap;gap:6px}
+  .msg .att-list{white-space:normal}
+  .msg .att-list:not(:last-child){margin-bottom:8px}
+  .att{display:flex;align-items:center;gap:6px;max-width:260px;padding:4px 8px;border-radius:8px;border:1px solid var(--border);background:var(--card);color:var(--fg);font-size:12px}
+  .att img{max-width:120px;max-height:90px;border-radius:5px;display:block}
+  .att span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .att button{padding:0 5px;border:0;background:none;color:var(--muted);font-size:14px}
+  #btnAttach,#btnPrompts{flex:none;padding:10px 11px}
+  body.dropping footer{outline:2px dashed var(--accent);outline-offset:-6px}
+
+  /* ============ folders + tags ============ */
+  #folderFilter{width:100%;padding:6px 8px;border:1px solid var(--border);border-radius:8px;background:var(--bg);color:var(--fg);font:inherit;font-size:13px}
+  #tagFilter{display:flex;flex-wrap:wrap;gap:4px}
+  #tagFilter:empty{display:none}
+  .tag{font-size:11px;padding:1px 7px;border-radius:999px;border:1px solid var(--border);background:var(--bg);color:var(--fg-soft)}
+  button.tag{cursor:pointer}
+  button.tag.on{background:var(--user);border-color:var(--user);color:#fff}
+  button.tag.on:hover:not(:disabled){background:var(--user);color:#fff}
+  .chat-labels{display:flex;flex-wrap:wrap;gap:4px;margin-top:5px}
+
+  /* ============ organize + prompt library dialogs ============ */
+  .modal .card.small{width:min(520px,100%)}
+  .dlg-input{width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg);color:var(--fg);font:inherit;font-size:13px}
+  .dlg-actions{display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end;margin-top:12px}
+  .prompt-item{border:1px solid var(--border);border-radius:10px;padding:10px;margin-bottom:8px}
+  .prompt-item b{display:block;font-size:13px}
+  .prompt-item p{margin:4px 0 0;font-size:12px;color:var(--muted);white-space:pre-wrap;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+  .prompt-item .dlg-actions{margin-top:8px}
+  .prompt-item button{font-size:12px;padding:3px 9px}
+  #promptForm{border-top:1px solid var(--border);margin-top:4px;padding-top:4px}
+
   /* ============ responsive ============ */
   @media (max-width:960px){
     .prof-meta{display:none}
@@ -1482,6 +1680,8 @@ HTML = r"""<!doctype html>
   <div class="side-body">
     <input id="chatSearch" placeholder="Search chats…" autocomplete="off">
     <button id="btnNewChat" class="primary">+ New chat</button>
+    <select id="folderFilter" title="Show chats from one folder"></select>
+    <div id="tagFilter"></div>
     <div id="chatList"></div>
   </div>
 </aside>
@@ -1626,7 +1826,11 @@ HTML = r"""<!doctype html>
 </div>
 
 <footer>
+  <div id="attachBar"></div>
   <form id="form">
+    <input type="file" id="fileInput" multiple hidden>
+    <button type="button" id="btnAttach" title="Attach images, PDFs or text files">📎</button>
+    <button type="button" id="btnPrompts" title="Prompt library">📚</button>
     <textarea id="input" rows="1" placeholder="Message… (Enter to send, Shift+Enter for newline)" autofocus></textarea>
     <button type="button" id="btnStop" style="display:none">Stop</button>
     <button type="button" id="btnMulti" title="Generate 6 replies one by one and pick the best (or reject them all)"><span class="icon">✦</span>Best of 6</button>
@@ -1732,6 +1936,35 @@ HTML = r"""<!doctype html>
   </div>
 </div>
 
+<div class="modal" id="orgModal">
+  <div class="card small">
+    <div class="mhead"><h2>Organize chat</h2><button id="orgClose" class="subtle">Close</button></div>
+    <div class="mbody">
+      <label>Folder<input id="orgFolder" class="dlg-input" list="folderList" maxlength="60" placeholder="No folder" autocomplete="off"></label>
+      <datalist id="folderList"></datalist>
+      <label>Tags (separate with commas)<input id="orgTags" class="dlg-input" placeholder="work, ideas" autocomplete="off"></label>
+      <div class="dlg-actions"><button id="orgSave" class="primary">Save</button></div>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="promptModal">
+  <div class="card small">
+    <div class="mhead"><h2>Prompt library</h2><button id="promptClose" class="subtle">Close</button></div>
+    <div class="mbody">
+      <div id="promptList"></div>
+      <div id="promptForm">
+        <label>Name<input id="promptTitle" class="dlg-input" maxlength="200" placeholder="e.g. Proofreader" autocomplete="off"></label>
+        <label>Prompt<textarea id="promptText" class="dlg-input" rows="4" placeholder="Write or paste the prompt"></textarea></label>
+        <div class="dlg-actions">
+          <button id="promptCancel" type="button">Clear</button>
+          <button id="promptSave" type="button" class="primary">Save prompt</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
 <script>
 const $ = id => document.getElementById(id);
 const log = $('log'), wrap = $('wrap'), input = $('input');
@@ -1752,6 +1985,11 @@ let saveTimer = null;
 let saveInFlight = false;
 let saveQueued = false;
 let allChats = [];
+let draftFiles = [];          // files waiting to be sent with the next message
+let filesLoading = 0;
+let folderFilter = null;      // null = all folders, '' = chats without a folder
+const tagFilter = new Set();
+let newChatFolder = '';       // folder for a chat that has not been saved yet
 const PICK_N = 6;
 let pickSession = null;   // active best-of-N picker session
 
@@ -1786,20 +2024,47 @@ function getMsgContent(m){
   return m.content || '';
 }
 
+function getAttachments(m){
+  if (m.versions && m.versions.length){
+    const v = m.versions[activeIdx(m)];
+    return (v && v.attachments) || [];
+  }
+  return m.attachments || [];
+}
+
+function withAttachments(obj, atts){
+  if (atts && atts.length) obj.attachments = atts;
+  return obj;
+}
+
+// One message as it is sent to the server.
+function wireMsg(m){
+  return withAttachments({ role: m.role, content: getMsgContent(m) }, getAttachments(m));
+}
+
+// Text of a message, or the names of its files when it has no text.
+function msgLabel(m){
+  return getMsgContent(m) || getAttachments(m).map(a => '📎 ' + a.name).join(' ');
+}
+
+function newUserMsg(text, atts){
+  return { id: nextId++, role: 'user', versions: [withAttachments({ content: text, meta: null }, atts)], active_version: 0 };
+}
+
 function setMsgContent(m, text, meta = null){
   if (!m.versions){
     m.versions = [{ content: text, meta }];
     m.active_version = 0;
   } else {
     const idx = activeIdx(m);
-    m.versions[idx] = { content: text, meta };
+    m.versions[idx] = withAttachments({ content: text, meta }, getAttachments(m));
   }
   delete m.content;
 }
 
-function addMsgVersion(m, text, meta = null){
+function addMsgVersion(m, text, meta = null, atts){
   ensureVersions(m);
-  m.versions.push({ content: text, meta });
+  m.versions.push(withAttachments({ content: text, meta }, atts));
   m.active_version = m.versions.length - 1;
   delete m.content;
 }
@@ -1809,6 +2074,7 @@ function serializeVersion(v, isActive){
   const o = (v && typeof v === 'object')
     ? { content: String(v.content || ''), meta: v.meta || null }
     : { content: String(v || ''), meta: null };
+  if (v && typeof v === 'object') withAttachments(o, v.attachments);
   // The active version's tail is simply "the messages after it" in the flat list.
   if (!isActive && v && typeof v === 'object' && Array.isArray(v.tail)){
     o.tail = v.tail.map(serializeMsg);
@@ -1833,7 +2099,8 @@ function deserializeMsg(s){
   if (Array.isArray(s.versions) && s.versions.length > 0){
     item.versions = s.versions.map(v => {
       if (v && typeof v === 'object'){
-        const o = { content: String(v.content || ''), meta: v.meta || null };
+        const o = withAttachments({ content: String(v.content || ''), meta: v.meta || null },
+                                  Array.isArray(v.attachments) ? v.attachments : null);
         if (Array.isArray(v.tail)){
           o.tail = v.tail
             .filter(x => x && (x.role === 'user' || x.role === 'assistant'))
@@ -1931,7 +2198,7 @@ function updateTOC(){
   for (const m of history){
     const item = document.createElement('div');
     item.className = 'toc-item ' + m.role + (m.hidden ? ' hidden' : '');
-    const content = getMsgContent(m);
+    const content = msgLabel(m);
     item.title = (m.hidden ? '(Hidden) ' : '') + (content || 'Empty message');
 
     const roleSpan = document.createElement('span');
@@ -1995,7 +2262,10 @@ function estimateSentTokens(messages){
   const sys = sysEnabled() ? ((activeProfile().system_prompt) || '') : '';
   let chars = sys.length;
   for (const m of messages) {
-    if (!m.hidden) chars += extract_text(m).length;
+    if (m.hidden) continue;
+    chars += extract_text(m).length;
+    // rough guess for files: text counts as characters, an image or PDF as ~800 tokens
+    for (const a of getAttachments(m)) chars += a.kind === 'text' ? a.data.length : 3200;
   }
   const activeCount = messages.filter(m => !m.hidden).length;
   return Math.ceil(chars / 4) + activeCount * 4 + 3;
@@ -2414,14 +2684,17 @@ function refreshUI(){ updateEmptyState(); refreshIdleRail(); }
 function wireMessages(extra){
   const out = history
     .filter(m => !m.pending && !m.hidden)
-    .map(m => ({ role: m.role, content: getMsgContent(m) }));
+    .map(wireMsg);
   if (extra) out.push(extra);
   return out;
 }
 
 function setBubble(bub, m){
   const content = getMsgContent(m);
-  if (m.role === 'assistant') bub.innerHTML = md(content); else bub.textContent = content;
+  if (m.role === 'assistant'){ bub.innerHTML = md(content); return; }
+  bub.textContent = content;
+  const atts = getAttachments(m);
+  if (atts.length) bub.prepend(attachmentList(atts));
 }
 
 function actBtn(parent, label, fn, cls){
@@ -2562,6 +2835,7 @@ function makeRow(m){
     actBtn(act, 'Edit', () => startEdit(m.id));
     actBtn(act, 'Resend', () => resendFrom(m.id));
   } else {
+    actBtn(act, 'Continue', () => continueMessage(m.id));
     actBtn(act, 'Regenerate', () => regenerateAt(m.id));
     actBtn(act, 'Best of ' + PICK_N, () => pickOfN({ targetMsg: m }));
     actBtn(act, 'Refine', () => refineMessage(m.id));
@@ -2640,7 +2914,7 @@ function deleteMsg(id){
 // Resend a user message. This creates a NEW version of that message (so the
 // counter shows e.g. 2/2) and keeps the previous version + everything that
 // followed it, which you can get back with the ‹ › buttons.
-function resendFrom(id, newText){
+function resendFrom(id, newText, newAtts){
   if (controller) return;
   const i = byId(id);
   if (i < 0) return;
@@ -2649,9 +2923,10 @@ function resendFrom(id, newText){
 
   if (m.role === 'user'){
     const text = newText !== undefined ? newText : getMsgContent(m);
+    const atts = (newAtts !== undefined ? newAtts : getAttachments(m)).slice();
     const parked = parkTail(i);
     if (row) dropRowsAfter(row);
-    addMsgVersion(m, text);
+    addMsgVersion(m, text, null, atts);
     if (row){
       setBubble(row.querySelector('.msg'), m);
       updateRowHeader(row, m);
@@ -2700,13 +2975,20 @@ function startEdit(id){
   ta.value = getMsgContent(m);
   const bar = document.createElement('div');
   bar.className = 'editbar';
-  box.append(ta, bar);
+  let atts = getAttachments(m).slice();
+  const files = document.createElement('div');
+  const paintFiles = () => files.replaceChildren(attachmentList(atts, k => { atts.splice(k, 1); paintFiles(); }));
+  paintFiles();
+  box.append(files, ta, bar);
   row.appendChild(box);
 
   const close = () => { box.remove(); row.classList.remove('editing'); bub.style.display = ''; act.style.display = ''; };
   const save = () => {
-    if (!ta.value.trim()){ ta.focus(); return false; }
+    if (!ta.value.trim() && !atts.length){ ta.focus(); return false; }
     setMsgContent(m, ta.value);
+    const v = m.versions[activeIdx(m)];
+    delete v.attachments;
+    withAttachments(v, atts);
     setBubble(bub, m);
     updateRowHeader(row, m);
     scheduleSave();
@@ -2716,9 +2998,9 @@ function startEdit(id){
   // "Save & resend" on a user message creates a NEW version with the edited text.
   const saveAsNewVersionAndResend = () => {
     const text = ta.value;
-    if (!text.trim()){ ta.focus(); return; }
+    if (!text.trim() && !atts.length){ ta.focus(); return; }
     close();
-    resendFrom(id, text);
+    resendFrom(id, text, atts);
   };
   actBtn(bar, 'Cancel', close);
   actBtn(bar, 'Save', () => { if (save()) close(); }, 'primary');
@@ -2819,7 +3101,7 @@ async function doRefine(id, instruction){
 
   const prior = history.slice(0, i)
     .filter(x => !x.pending && !x.hidden)
-    .map(x => ({ role: x.role, content: getMsgContent(x) }));
+    .map(wireMsg);
 
   const estSent = estimateSentTokens([...prior, { role: 'user', content: instruction }, { role: 'assistant', content: base }]);
   setRail({
@@ -2996,13 +3278,14 @@ $('btnStop').onclick = () => {
 $('form').addEventListener('submit', e => {
   e.preventDefault();
   if (controller) return;
+  if (filesLoading){ toast('Still reading your file, try again in a second', 'warn'); return; }
   const text = input.value.trim();
-  if (!text){
+  if (!text && !draftFiles.length){
     if (history.length && history[history.length - 1].role === 'user') generate();
     return;
   }
   input.value = ''; input.style.height = 'auto';
-  const m = { id: nextId++, role: 'user', versions: [{ content: text, meta: null }], active_version: 0 };
+  const m = newUserMsg(text, takeDraftFiles());
   history.push(m);
   wrap.appendChild(makeRow(m));
   refreshUI();
@@ -3244,6 +3527,7 @@ function ensureChatId(){
   if (!currentChatId){
     currentChatId = genId();
     currentChatTitle = '';
+    newChatFolder = folderFilter || '';      // a chat started while viewing a folder goes there
     try { localStorage.setItem('lastChatId', currentChatId); } catch {}
   }
 }
@@ -3251,7 +3535,7 @@ function ensureChatId(){
 function autoTitle(){
   const first = history.find(m => m.role === 'user' && !m.pending);
   if (!first) return 'Untitled';
-  const t = getMsgContent(first).replace(/\s+/g, ' ').trim();
+  const t = msgLabel(first).replace(/\s+/g, ' ').trim();
   return (t.slice(0, 60) || 'Untitled') + (t.length > 60 ? '…' : '');
 }
 
@@ -3264,12 +3548,15 @@ async function saveCurrentChat(){
     const messages = history
       .filter(m => !m.pending)
       .map(serializeMsg);
+    const body = { title: currentChatTitle, messages };
+    if (newChatFolder) body.folder = newChatFolder;
     const res = await fetch('/api/chats/' + currentChatId, {
       method: 'PUT',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ title: currentChatTitle, messages })
+      body: JSON.stringify(body)
     });
     if (res.ok){
+      if (body.folder) newChatFolder = '';
       logEvent('save', 'Saved "' + currentChatTitle + '"', { messages: messages.length });
       loadChatList();
     } else {
@@ -3308,6 +3595,7 @@ async function newChat(){
   await flushSave();
   currentChatId = null;
   currentChatTitle = '';
+  newChatFolder = '';
   try { localStorage.removeItem('lastChatId'); } catch {}
   clearHistoryView();
   loadChatList();
@@ -3327,6 +3615,7 @@ async function openChat(id){
     history = deserializeList(data.messages);
     currentChatId = id;
     currentChatTitle = data.title || '';
+    newChatFolder = '';
     try { localStorage.setItem('lastChatId', id); } catch {}
     wrap.innerHTML = '';
     appendRows(history);
@@ -3463,9 +3752,12 @@ function renderChatList(){
   if (!q) filtered = allChats;
   else if (searchHits) filtered = allChats.filter(c => searchHits.has(c.id));
   else filtered = allChats.filter(c => (c.title || '').toLowerCase().includes(q));  // fallback while searching
+  paintFilters();
+  if (folderFilter !== null) filtered = filtered.filter(c => (c.folder || '') === folderFilter);
+  for (const t of tagFilter) filtered = filtered.filter(c => (c.tags || []).includes(t));
   list.innerHTML = '';
   if (!filtered.length){
-    list.innerHTML = '<div class="empty">' + (q ? 'No matches.' : 'No saved chats yet.<br>Send a message to create one.') + '</div>';
+    list.innerHTML = '<div class="empty">' + (q || folderFilter !== null || tagFilter.size ? 'No matches.' : 'No saved chats yet.<br>Send a message to create one.') + '</div>';
     return;
   }
   for (const c of filtered){
@@ -3483,6 +3775,18 @@ function renderChatList(){
     const when = c.updated_at ? new Date(c.updated_at * 1000).toLocaleString() : '';
     meta.textContent = (c.message_count || 0) + ' msg' + (c.message_count === 1 ? '' : 's') + (when ? ' · ' + when : '');
     item.appendChild(meta);
+
+    if (c.folder || (c.tags && c.tags.length)){
+      const labels = document.createElement('div');
+      labels.className = 'chat-labels';
+      for (const text of [c.folder ? '📁 ' + c.folder : '', ...(c.tags || []).map(t => '#' + t)]){
+        if (!text) continue;
+        const chip = document.createElement('span');
+        chip.className = 'tag'; chip.textContent = text;
+        labels.appendChild(chip);
+      }
+      item.appendChild(labels);
+    }
 
     const hit = q && searchHits ? searchHits.get(c.id) : null;
     if (c.preview && !(hit && hit.snippet)){
@@ -3502,6 +3806,7 @@ function renderChatList(){
     const actions = document.createElement('div');
     actions.className = 'chat-actions';
     actBtn(actions, 'Rename', (e) => { e.stopPropagation(); renameChat(c.id, c.title); });
+    actBtn(actions, 'Organize', (e) => { e.stopPropagation(); organizeChat(c); });
     actBtn(actions, 'Delete', (e) => { e.stopPropagation(); deleteChat(c.id); }, 'danger');
     item.appendChild(actions);
 
@@ -4114,7 +4419,7 @@ const PICK_STATUS_LABEL = { queued: 'Queued', generating: 'Writing…', done: 'R
 // Append an optional extra instruction to the last user message of the request
 // (the stored conversation is never modified – this only affects the API call).
 function withInstruction(msgs, instr){
-  const out = msgs.map(m => ({ role: m.role, content: m.content }));
+  const out = msgs.map(m => Object.assign({}, m));
   if (!instr) return out;
   const note = 'Additional instruction for your reply: ' + instr;
   for (let k = out.length - 1; k >= 0; k--){
@@ -4448,7 +4753,7 @@ function pickOfN(opts = {}){
     if (ti === 0){ setHint('Nothing before this message to generate from.', ''); return; }
     reqMsgs = history.slice(0, ti)
       .filter(x => !x.pending && !x.hidden)
-      .map(x => ({ role: x.role, content: getMsgContent(x) }));
+      .map(wireMsg);
     const row = rowOf(target.id);
     parkTail(ti);                            // keep follow-ups safe on the current version
     if (row) dropRowsAfter(row);
@@ -4499,10 +4804,11 @@ $('pickReject').onclick = () => decidePick(pickSession, { type: 'reject' });
 
 $('btnMulti').onclick = () => {
   if (controller) return;
+  if (filesLoading){ toast('Still reading your file, try again in a second', 'warn'); return; }
   const text = input.value.trim();
-  if (text){
+  if (text || draftFiles.length){
     input.value = ''; input.style.height = 'auto';
-    const m = { id: nextId++, role: 'user', versions: [{ content: text, meta: null }], active_version: 0 };
+    const m = newUserMsg(text, takeDraftFiles());
     history.push(m);
     wrap.appendChild(makeRow(m));
     refreshUI();
@@ -4521,6 +4827,8 @@ $('btnMulti').onclick = () => {
 // ============================================================
 async function showPreview(){
   const draft = input.value.trim();
+  const extra = (draft || draftFiles.length)
+    ? withAttachments({ role: 'user', content: draft }, draftFiles.slice()) : null;
   $('pvText').textContent = 'Loading…';
   $('pvNote').textContent = '';
   $('modal').classList.add('open');
@@ -4528,7 +4836,7 @@ async function showPreview(){
     const res = await fetch('/api/preview', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ messages: wireMessages(draft ? { role: 'user', content: draft } : null) })
+      body: JSON.stringify({ messages: wireMessages(extra) })
     });
     const p = await res.json();
     const lines = [p.method + ' ' + p.url];
@@ -4537,9 +4845,10 @@ async function showPreview(){
     $('pvText').textContent = lines.join('\n');
 
     const msgs = p.body.messages;
-    const chars = msgs.reduce((a, x) => a + x.content.length, 0);
+    const textOf = c => typeof c === 'string' ? c : c.map(part => part.text || '').join('');
+    const chars = msgs.reduce((a, x) => a + textOf(x.content).length, 0);
     let note = 'Profile ' + (p.profile || '?') + ' · ' + msgs.length + ' message' + (msgs.length === 1 ? '' : 's') + ' · ' +
-      chars.toLocaleString() + ' characters (' + estimateSentTokens(msgs) + ' est. tokens). API key masked. Hidden and deleted messages not included.';
+      chars.toLocaleString() + ' characters (' + estimateSentTokens(wireMessages(extra)) + ' est. tokens). API key masked. Hidden and deleted messages not included.';
     note += p.system_prompt_enabled ? ' System prompt: enabled.' : ' System prompt: DISABLED (not sent).';
     if (draft) note += ' Includes the unsent text from the input box as the next user message.';
     if (p.retry.max_retries > 0 && p.retry.trigger_phrases.length){
@@ -4561,6 +4870,460 @@ $('btnPvCopy').onclick = async () => {
     setTimeout(() => { $('btnPvCopy').textContent = 'Copy'; }, 1200);
   } catch {}
 };
+
+// ============================================================
+// Attachments
+// ============================================================
+const MAX_FILES = 10;
+const MAX_FILE_BYTES = 10 * 1024 * 1024;     // images and PDFs
+const MAX_TEXT_BYTES = 500 * 1024;
+const MAX_IMAGE_SIDE = 2048;
+
+function attachmentList(atts, onRemove){
+  const box = document.createElement('div');
+  box.className = 'att-list';
+  atts.forEach((a, k) => {
+    const el = document.createElement('div');
+    el.className = 'att';
+    el.title = a.name;
+    if (a.kind === 'image'){
+      const img = document.createElement('img');
+      img.src = a.data; img.alt = a.name;
+      el.appendChild(img);
+    } else {
+      const name = document.createElement('span');
+      name.textContent = (a.kind === 'pdf' ? '📕 ' : '📄 ') + a.name;
+      el.appendChild(name);
+    }
+    if (onRemove){
+      const x = actBtn(el, '×', () => onRemove(k));
+      x.title = 'Remove ' + a.name;
+    }
+    box.appendChild(el);
+  });
+  return box;
+}
+
+function paintDraftFiles(){
+  const bar = $('attachBar');
+  bar.replaceChildren();
+  if (draftFiles.length){
+    bar.appendChild(attachmentList(draftFiles, k => { draftFiles.splice(k, 1); paintDraftFiles(); }));
+  }
+}
+
+function takeDraftFiles(){
+  const out = draftFiles;
+  draftFiles = [];
+  paintDraftFiles();
+  return out;
+}
+
+function readDataUrl(blob){
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result);
+    r.onerror = () => reject(new Error('could not be read'));
+    r.readAsDataURL(blob);
+  });
+}
+
+// Large photos are scaled down so chats stay small and models accept them.
+async function imageData(file){
+  const url = await readDataUrl(file);
+  if (file.type === 'image/gif') return url;
+  const img = new Image();
+  img.src = url;
+  try { await img.decode(); } catch { throw new Error('is not a readable image'); }
+  const scale = Math.min(1, MAX_IMAGE_SIDE / Math.max(img.width, img.height));
+  if (scale === 1 && file.size <= 1.5 * 1024 * 1024) return url;
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(img.width * scale));
+  canvas.height = Math.max(1, Math.round(img.height * scale));
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#fff';                      // JPEG has no transparency
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL('image/jpeg', 0.9);
+}
+
+async function fileToAttachment(file){
+  const name = file.name || 'pasted-file';
+  const isImage = /^image\/(png|jpeg|webp|gif)$/.test(file.type);
+  const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(name);
+  if (isImage || isPdf){
+    if (file.size > MAX_FILE_BYTES) throw new Error('is larger than 10 MB');
+    if (isImage) return { kind: 'image', name, data: await imageData(file) };
+    const data = await readDataUrl(file);
+    return { kind: 'pdf', name, data: data.replace(/^data:[^;,]*/, 'data:application/pdf') };
+  }
+  if (file.size > MAX_TEXT_BYTES) throw new Error('is larger than 500 KB of text');
+  let text;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer());
+  } catch { text = null; }
+  if (text === null || text.includes('\u0000')) throw new Error('is not an image, PDF or text file');
+  if (!text) throw new Error('is empty');
+  return { kind: 'text', name, data: text };
+}
+
+async function addFiles(files){
+  filesLoading++;
+  try {
+    for (const file of Array.from(files)){
+      if (draftFiles.length >= MAX_FILES){ toast('At most ' + MAX_FILES + ' files per message', 'warn'); break; }
+      try {
+        draftFiles.push(await fileToAttachment(file));
+        paintDraftFiles();
+      } catch (e){
+        toast((file.name || 'File') + ' ' + e.message, 'error', 4000);
+      }
+    }
+  } finally {
+    filesLoading--;
+    focusComposer();
+  }
+}
+
+$('btnAttach').onclick = () => $('fileInput').click();
+$('fileInput').onchange = e => {
+  const files = Array.from(e.target.files);
+  e.target.value = '';
+  addFiles(files);
+};
+input.addEventListener('paste', e => {
+  const data = e.clipboardData;
+  if (data && data.files.length && !data.getData('text/plain')){
+    e.preventDefault();
+    addFiles(data.files);
+  }
+});
+for (const area of [log, document.querySelector('footer')]){
+  area.addEventListener('dragover', e => {
+    if (!e.dataTransfer.types.includes('Files')) return;
+    e.preventDefault();
+    document.body.classList.add('dropping');
+  });
+  area.addEventListener('dragleave', e => {
+    if (!area.contains(e.relatedTarget)) document.body.classList.remove('dropping');
+  });
+  area.addEventListener('drop', e => {
+    document.body.classList.remove('dropping');
+    if (!e.dataTransfer.files.length) return;
+    e.preventDefault();
+    addFiles(e.dataTransfer.files);
+  });
+}
+
+// ============================================================
+// Continue a reply
+// ============================================================
+const CONTINUE_PROMPT = 'Continue your previous reply exactly where it stopped. Output only the continuation: ' +
+  'do not repeat any of it, do not add an introduction, and keep the same language, style and formatting.';
+
+function joinContinuation(base, more){
+  if (!more) return base;
+  // the model opens the code block again although it is still open
+  if ((base.match(/```/g) || []).length % 2) more = more.replace(/^\s*```[\w+-]+\n/, '');
+  // the model repeats the end of the old text
+  for (let n = Math.min(base.length, more.length, 200); n >= 12; n--){
+    if (base.endsWith(more.slice(0, n))) return base + more.slice(n);
+  }
+  if (/[.!?,;:]["'”’*)]*$/.test(base) && /^[A-Za-z]/.test(more)) return base + ' ' + more;
+  return base + more;
+}
+
+async function continueMessage(id){
+  if (controller) return;
+  const i = byId(id);
+  if (i < 0) return;
+  const m = history[i];
+  const base = getMsgContent(m);
+  if (m.role !== 'assistant' || !base) return;
+  wrap.querySelectorAll('.row.error').forEach(n => n.remove());
+  const row = rowOf(id);
+  const bub = row.querySelector('.msg');
+
+  const reqMsgs = history.slice(0, i).filter(x => !x.pending && !x.hidden).map(wireMsg);
+  reqMsgs.push({ role: 'assistant', content: base }, { role: 'user', content: CONTINUE_PROMPT });
+  const sentEst = estimateSentTokens(reqMsgs);
+
+  let more = '', count = 0, tFirst = 0, tStart = performance.now(), pending = false;
+  const paint = () => {
+    pending = false;
+    const stick = nearBottom();
+    bub.innerHTML = md(joinContinuation(base, more));
+    if (stick) scrollDown();
+    setRail({ recv: String(count) });
+  };
+
+  controller = new AbortController();
+  setBusy(true);
+  bub.classList.add('cursor');
+  setRail({ speed: '—', sent: String(sentEst), recv: '0', eta: '…', etaSub: 'continuing', progress: 0, state: 'streaming' });
+  logEvent('request', 'Continue request (profile ' + config.active_profile + ')', { messages: reqMsgs.length, estSent: sentEst });
+
+  try {
+    const res = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messages: reqMsgs }),
+      signal: controller.signal,
+    });
+    if (!res.ok || !res.body) throw new Error('HTTP ' + res.status);
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    outer: for (;;){
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let k;
+      while ((k = buf.indexOf('\n\n')) >= 0){
+        const ev = buf.slice(0, k).trim(); buf = buf.slice(k + 2);
+        if (!ev.startsWith('data:')) continue;
+        const data = ev.slice(5).trim();
+        if (data === '[DONE]') break outer;
+        let j; try { j = JSON.parse(data) } catch { continue }
+        if (j.retry){
+          more = ''; count = 0; tFirst = 0; tStart = performance.now();
+          logEvent('retry', 'Continue: retry ' + j.retry.attempt + '/' + j.retry.max);
+          continue;
+        }
+        if (j.error){
+          const em = typeof j.error === 'string' ? j.error : (j.error.message || JSON.stringify(j.error));
+          addError('Continue: ' + em);
+          logEvent('error', 'Continue upstream error: ' + em);
+          continue;
+        }
+        const delta = j.choices && j.choices[0] && j.choices[0].delta;
+        if (delta && delta.content){
+          if (!tFirst) tFirst = performance.now();
+          more += delta.content; count++;
+          if (!pending){ pending = true; requestAnimationFrame(paint); }
+        }
+      }
+    }
+  } catch (err){
+    if (err.name !== 'AbortError'){
+      addError('Continue failed: ' + err.message);
+      logEvent('error', 'Continue failed: ' + err.message);
+    } else {
+      logEvent('info', 'Continue stopped by user');
+    }
+  } finally {
+    bub.classList.remove('cursor');
+    const duration = performance.now() - tStart;
+    const full = joinContinuation(base, more);
+    if (full !== base){
+      const old = m.versions[activeIdx(m)].meta || {};
+      addRefinedVersion(m, full);              // the shorter reply stays available with ‹ ›
+      const meta = { tokens: (old.tokens || 0) + count, duration: (old.duration || 0) + duration,
+                     ttft: old.ttft || (tFirst ? tFirst - tStart : 0) };
+      m.versions[activeIdx(m)].meta = meta;
+      updateRowHeader(row, m);
+      showRowMeta(m, meta.tokens, meta.duration, meta.ttft);
+      scheduleSave();
+      logEvent('done', 'Continued — ' + count + ' tok added');
+    } else {
+      toast('Nothing was added', 'warn');
+    }
+    bub.innerHTML = md(getMsgContent(m));
+    setRail({ state: full !== base ? 'done' : null, eta: (duration / 1000).toFixed(2) + 's', etaSub: 'total', progress: 100 });
+    controller = null;
+    setBusy(false);
+    updateTOC();
+    focusComposer();
+  }
+}
+
+// ============================================================
+// Folders and tags
+// ============================================================
+function paintFilters(){
+  const folders = [...new Set(allChats.map(c => c.folder).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  const tags = [...new Set(allChats.flatMap(c => c.tags || []))].sort((a, b) => a.localeCompare(b));
+  if (folderFilter && !folders.includes(folderFilter)) folderFilter = null;
+  for (const t of [...tagFilter]) if (!tags.includes(t)) tagFilter.delete(t);
+
+  const sel = $('folderFilter');
+  sel.replaceChildren(new Option('All folders', 'all'), new Option('No folder', 'none'),
+                      ...folders.map(f => new Option('📁 ' + f, 'f:' + f)));
+  sel.value = folderFilter === null ? 'all' : folderFilter === '' ? 'none' : 'f:' + folderFilter;
+  $('folderList').replaceChildren(...folders.map(f => new Option(f)));
+
+  $('tagFilter').replaceChildren(...tags.map(t => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'tag' + (tagFilter.has(t) ? ' on' : '');
+    b.textContent = '#' + t;
+    b.onclick = () => { if (!tagFilter.delete(t)) tagFilter.add(t); renderChatList(); };
+    return b;
+  }));
+}
+
+$('folderFilter').onchange = e => {
+  const v = e.target.value;
+  folderFilter = v === 'all' ? null : v === 'none' ? '' : v.slice(2);
+  renderChatList();
+};
+
+let orgChatId = null;
+function organizeChat(c){
+  orgChatId = c.id;
+  $('orgFolder').value = c.folder || '';
+  $('orgTags').value = (c.tags || []).join(', ');
+  $('orgModal').classList.add('open');
+  $('orgFolder').focus();
+}
+
+async function saveOrganize(){
+  const id = orgChatId;
+  try {
+    const res = await fetch('/api/chats/' + id, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ folder: $('orgFolder').value, tags: $('orgTags').value.split(',') }),
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    if (id === currentChatId) newChatFolder = '';
+    $('orgModal').classList.remove('open');
+    toast('Saved', 'success', 1500);
+    loadChatList();
+  } catch (e){
+    logEvent('error', 'Organize failed: ' + e.message);
+    toast('Could not save folder / tags', 'error');
+  }
+}
+$('orgSave').onclick = saveOrganize;
+$('orgClose').onclick = () => $('orgModal').classList.remove('open');
+for (const id of ['orgFolder', 'orgTags']){
+  $(id).addEventListener('keydown', e => { if (e.key === 'Enter'){ e.preventDefault(); saveOrganize(); } });
+}
+
+// ============================================================
+// Prompt library (saved to prompts.json)
+// ============================================================
+let prompts = [];
+let editingPrompt = null;
+
+function resetPromptForm(){
+  editingPrompt = null;
+  $('promptTitle').value = '';
+  $('promptText').value = '';
+  $('promptSave').textContent = 'Save prompt';
+}
+
+async function storePrompts(next){
+  try {
+    const res = await fetch('/api/prompts', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompts: next }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || res.status);
+    prompts = data.prompts;
+    renderPrompts();
+    return true;
+  } catch (e){
+    logEvent('error', 'Saving prompts failed: ' + e.message);
+    toast('Could not save prompts', 'error');
+    return false;
+  }
+}
+
+async function useAsSystemPrompt(p){
+  const old = (activeProfile().system_prompt || '').trim();
+  if (old && old !== p.text.trim() &&
+      !confirm('Replace the system prompt of profile ' + config.active_profile + '?')) return;
+  if (controller){ toast('Stop the current stream first', 'warn'); return; }
+  try {
+    const res = await fetch('/api/config', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ profile: config.active_profile, fields: { system_prompt: p.text }, system_prompt_enabled: true }),
+    });
+    const c = await res.json();
+    if (!res.ok) throw new Error(c.error || res.status);
+    config = c;
+    paintProfileSwitcher();
+    fillForm();
+    refreshIdleRail();
+    $('promptModal').classList.remove('open');
+    toast('System prompt set for profile ' + config.active_profile, 'success');
+  } catch (e){
+    logEvent('error', 'Could not set system prompt: ' + e.message);
+    toast('Could not set system prompt', 'error');
+  }
+}
+
+function renderPrompts(){
+  const list = $('promptList');
+  list.replaceChildren();
+  if (!prompts.length){
+    list.innerHTML = '<div class="empty">No saved prompts yet. Add one below.</div>';
+    return;
+  }
+  for (const p of prompts){
+    const item = document.createElement('div');
+    item.className = 'prompt-item';
+    const title = document.createElement('b');
+    title.textContent = p.title;
+    const text = document.createElement('p');
+    text.textContent = p.text;
+    const bar = document.createElement('div');
+    bar.className = 'dlg-actions';
+    actBtn(bar, 'Insert', () => {
+      input.value = input.value ? input.value + '\n' + p.text : p.text;
+      input.dispatchEvent(new Event('input'));
+      $('promptModal').classList.remove('open');
+      input.focus();
+    }, 'primary');
+    actBtn(bar, 'Use as system prompt', () => useAsSystemPrompt(p));
+    actBtn(bar, 'Edit', () => {
+      editingPrompt = p.id;
+      $('promptTitle').value = p.title;
+      $('promptText').value = p.text;
+      $('promptSave').textContent = 'Save changes';
+      $('promptText').focus();
+    });
+    actBtn(bar, 'Delete', () => {
+      if (!confirm('Delete the prompt "' + p.title + '"?')) return;
+      if (editingPrompt === p.id) resetPromptForm();
+      storePrompts(prompts.filter(x => x.id !== p.id));
+    });
+    item.append(title, text, bar);
+    list.appendChild(item);
+  }
+}
+
+$('btnPrompts').onclick = async () => {
+  try {
+    const res = await fetch('/api/prompts');
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || res.status);
+    prompts = data.prompts;
+  } catch (e){
+    logEvent('error', 'Could not load prompts: ' + e.message);
+    toast('Could not load prompts', 'error');
+    return;                        // never overwrite a library we could not read
+  }
+  resetPromptForm();
+  $('promptText').value = input.value.trim();   // easy way to save what you just typed
+  renderPrompts();
+  $('promptModal').classList.add('open');
+};
+$('promptSave').onclick = async () => {
+  const text = $('promptText').value;
+  if (!text.trim()){ $('promptText').focus(); return; }
+  const title = $('promptTitle').value.trim() || text.trim().replace(/\s+/g, ' ').slice(0, 40);
+  const item = { id: editingPrompt || genId(), title, text };
+  const next = editingPrompt ? prompts.map(p => p.id === editingPrompt ? item : p) : [...prompts, item];
+  if (await storePrompts(next)){ resetPromptForm(); toast('Prompt saved', 'success', 1500); }
+};
+$('promptCancel').onclick = resetPromptForm;
+$('promptClose').onclick = () => $('promptModal').classList.remove('open');
 
 // ============================================================
 // Keyboard shortcuts
@@ -4593,7 +5356,9 @@ document.addEventListener('keydown', e => {
     return;
   }
   if (e.key === 'Escape'){
-    if ($('modal').classList.contains('open')){ $('modal').classList.remove('open'); return; }
+    for (const id of ['modal', 'orgModal', 'promptModal']){
+      if ($(id).classList.contains('open')){ $(id).classList.remove('open'); return; }
+    }
   }
   if (mod && e.key.toLowerCase() === 'b' && !e.shiftKey){
     e.preventDefault();
