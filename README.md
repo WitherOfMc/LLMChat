@@ -4,6 +4,7 @@ A local chat app for OpenAI-compatible APIs, with saved chats and a five-page no
 
 - Attach images, PDFs and text files (images and PDFs need a model that can read them)
 - Organize saved chats with folders and tags
+- Pin chats to the top, and let the model title new chats
 - Set the model's thinking (auto, off, low, high, max) and read its reasoning
 - Continue a reply that stopped early
 

@@ -99,6 +99,12 @@ Thinking:
   - reasoning_content is shown in a fold-out box above the reply and saved with it;
     it is not sent back to the API
 
+Pinned chats and titles:
+  - "Pin" keeps a chat at the top of the list
+  - after the first reply the model writes a short title (one extra request to the
+    active profile); it can be switched off in Settings and never replaces a name
+    you chose
+
 Continue:
   - "Continue" on a reply carries on where it stopped, as a new version
 
@@ -169,6 +175,7 @@ def _profile_defaults(suffix: str, *, fb_base: str, fb_key: str, fb_model: str) 
 DEFAULTS = {
     "active_profile": "A",
     "system_prompt_enabled": True,
+    "auto_title": True,
     "profiles": {
         "A": _profile_defaults(
             "",
@@ -200,6 +207,7 @@ def load_config() -> dict:
     cfg = {
         "active_profile": "A",
         "system_prompt_enabled": True,
+        "auto_title": True,
         "profiles": {letter: dict(DEFAULTS["profiles"][letter]) for letter in PROFILE_LETTERS},
     }
     try:
@@ -223,6 +231,7 @@ def load_config() -> dict:
         cfg["active_profile"] = ap
         if "system_prompt_enabled" in data:
             cfg["system_prompt_enabled"] = bool(data["system_prompt_enabled"])
+        cfg["auto_title"] = bool(data.get("auto_title", True))
         return cfg
 
     flat_keys = set(PROFILE_FIELDS)
@@ -284,6 +293,7 @@ def sanitize_config(body: dict, cur: dict) -> dict:
     new = {
         "active_profile": cur["active_profile"],
         "system_prompt_enabled": bool(cur.get("system_prompt_enabled", True)),
+        "auto_title": bool(cur.get("auto_title", True)),
         "profiles": {k: dict(v) for k, v in cur["profiles"].items()},
     }
     if "active_profile" in body:
@@ -292,6 +302,8 @@ def sanitize_config(body: dict, cur: dict) -> dict:
             new["active_profile"] = ap
     if "system_prompt_enabled" in body:
         new["system_prompt_enabled"] = bool(body["system_prompt_enabled"])
+    if "auto_title" in body:
+        new["auto_title"] = bool(body["auto_title"])
     target = str(body.get("profile") or new["active_profile"]).upper()
     if target not in PROFILE_LETTERS:
         target = new["active_profile"]
@@ -319,6 +331,7 @@ def public_view(cfg: dict) -> dict:
         "active_profile": cfg["active_profile"],
         "system_prompt_enabled": bool(cfg.get("system_prompt_enabled", True)),
         "profiles": {k: public_profile(v) for k, v in cfg["profiles"].items()},
+        "auto_title": bool(cfg.get("auto_title", True)),
         "config_exists": CONFIG_PATH.exists(),
     }
 
@@ -719,6 +732,53 @@ async def preview(request: Request):
     )
 
 
+def clean_title(raw: str) -> str:
+    raw = re.sub(r"<think>.*?(</think>|$)", "", raw, flags=re.S)
+    line = next((x for x in raw.splitlines() if x.strip()), "")
+    line = re.sub(r"^\W*title\s*:", "", line.strip(), flags=re.I)
+    line = " ".join(line.split()).strip(" \"'`*#“”‘’").rstrip(".")
+    return line[:60]
+
+
+@app.post("/api/title")
+async def make_title(request: Request):
+    """Ask the active model for a short name for a new chat."""
+    body = await request.json()
+    cfg = request.app.state.cfg
+    p = cfg["profiles"][cfg["active_profile"]]
+    lines = []
+    for m in body.get("messages") or []:
+        if isinstance(m, dict) and m.get("role") in ("user", "assistant"):
+            text = extract_content(m) or " ".join(str(a.get("name") or "") for a in extract_attachments(m))
+            lines.append(f'{m["role"].upper()}: {text[:1500]}')
+    if not lines:
+        return JSONResponse({"title": ""})
+    payload = {
+        "model": p["model"],
+        "stream": False,
+        "messages": [{"role": "user", "content": (
+            "Write a title of at most 6 words for the conversation below, in its language. "
+            "Reply with the title only, without quotes.\n\n" + "\n\n".join(lines))}],
+    }
+    # A title needs no thinking; servers that reject the setting get a second try without it.
+    for extra in (thinking_param(False), {}):
+        try:
+            r = await request.app.state.client.post(
+                p["base_url"] + "/chat/completions", headers=make_headers(p["api_key"]),
+                json={**payload, **extra}, timeout=60.0)
+        except httpx.HTTPError as e:
+            return JSONResponse({"error": f"Connection error: {e!r}"}, status_code=502)
+        if r.status_code not in (400, 422):
+            break
+    if r.status_code >= 400:
+        return JSONResponse({"error": f"HTTP {r.status_code}: {err_message(r)}"}, status_code=502)
+    try:
+        title = clean_title(r.json()["choices"][0]["message"]["content"] or "")
+    except (ValueError, KeyError, IndexError, TypeError):
+        return JSONResponse({"error": "Unexpected reply to the title request"}, status_code=502)
+    return JSONResponse({"title": title})
+
+
 @app.post("/api/refine")
 async def refine(request: Request):
     body = await request.json()
@@ -831,11 +891,12 @@ async def list_chats():
                     "preview": chat_preview(data.get("messages")),
                     "folder": clean_folder(data.get("folder")),
                     "tags": clean_tags(data.get("tags")),
+                    "pinned": bool(data.get("pinned")),
                 }
             )
         except (OSError, ValueError, TypeError):
             continue
-    items.sort(key=lambda x: x["updated_at"], reverse=True)
+    items.sort(key=lambda x: (x["pinned"], x["updated_at"]), reverse=True)
     return JSONResponse(items)
 
 
@@ -932,10 +993,11 @@ async def put_chat(cid: str, request: Request):
     now = int(time.time())
     created = now
     updated = now
-    folder, tags = "", []
+    folder, tags, pinned = "", [], False
     try:
         old = read_chat(cid)
         folder, tags = clean_folder(old.get("folder")), clean_tags(old.get("tags"))
+        pinned = bool(old.get("pinned"))
         try:
             created = int(old.get("created_at") or now)
         except (TypeError, ValueError):
@@ -961,6 +1023,7 @@ async def put_chat(cid: str, request: Request):
         "updated_at": updated,
         "folder": clean_folder(body["folder"]) if "folder" in body else folder,
         "tags": clean_tags(body["tags"]) if "tags" in body else tags,
+        "pinned": bool(body["pinned"]) if "pinned" in body else pinned,
         "messages": clean,
     }
     try:
@@ -974,7 +1037,7 @@ async def put_chat(cid: str, request: Request):
 
 @app.patch("/api/chats/{cid}")
 async def organize_chat(cid: str, request: Request):
-    """Change only the folder / tags of a chat, leaving its messages alone."""
+    """Change folder / tags / pin / title of a chat, leaving its messages alone."""
     if not valid_id(cid):
         return JSONResponse({"error": "Invalid chat id"}, status_code=400)
     try:
@@ -989,6 +1052,12 @@ async def organize_chat(cid: str, request: Request):
             data["folder"] = clean_folder(body["folder"])
         if "tags" in body:
             data["tags"] = clean_tags(body["tags"])
+        if "pinned" in body:
+            data["pinned"] = bool(body["pinned"])
+        # "if_title" keeps an automatic title from replacing one the user chose meanwhile
+        title = str(body.get("title") or "").strip()[:200]
+        if title and body.get("if_title", data.get("title")) == data.get("title"):
+            data["title"] = title
         write_chat(cid, data)
     except FileNotFoundError:
         return JSONResponse({"error": "Not found"}, status_code=404)
@@ -1595,6 +1664,11 @@ HTML = r"""<!doctype html>
   button.tag{cursor:pointer}
   button.tag.on{background:var(--user);border-color:var(--user);color:#fff}
   button.tag.on:hover:not(:disabled){background:var(--user);color:#fff}
+  #chatList .chat-item.pinned .chat-title::before{content:"📌 "}
+  #chatList .chat-actions{gap:0}
+  #chatList .chat-actions button{padding:2px 5px}
+  .check{flex-direction:row;align-items:center;gap:8px;cursor:pointer}
+  .check input{width:auto;margin:0;flex:none}
   .chat-labels{display:flex;flex-wrap:wrap;gap:4px;margin-top:5px}
 
   /* ============ organize dialog ============ */
@@ -1870,6 +1944,12 @@ HTML = r"""<!doctype html>
       </div>
       <label>System prompt<textarea id="system_prompt" rows="3" placeholder="Optional"></textarea></label>
       <p class="desc" style="margin-top:6px">Use the <b>System</b> button in the header to turn the system prompt on or off without deleting it.</p>
+    </fieldset>
+
+    <fieldset>
+      <legend>Chats</legend>
+      <label class="check"><input type="checkbox" id="autoTitle">Name new chats automatically</label>
+      <p class="desc" style="margin-top:6px">After the first reply the model writes a short title. This is one extra request. Applies to all profiles.</p>
     </fieldset>
 
     <fieldset>
@@ -2439,7 +2519,27 @@ function paintProfileSwitcher(){
   $('profMeta').textContent = bits.join(' · ');
   paintSysToggle();
   paintThink();
+  $('autoTitle').checked = config.auto_title !== false;
 }
+
+$('autoTitle').onchange = async e => {
+  const on = e.target.checked;
+  try {
+    const res = await fetch('/api/config', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ auto_title: on }),
+    });
+    const c = await res.json();
+    if (!res.ok) throw new Error(c.error || res.status);
+    config = c;
+    toast('Automatic titles ' + (on ? 'on' : 'off'), 'info', 1600);
+  } catch (err){
+    e.target.checked = !on;
+    logEvent('error', 'Could not change automatic titles: ' + err.message);
+    toast('Could not save that setting', 'error');
+  }
+};
 
 function thinkMode(){
   const p = activeProfile();
@@ -3621,6 +3721,41 @@ function autoTitle(){
   return (t.slice(0, 60) || 'Untitled') + (t.length > 60 ? '…' : '');
 }
 
+// After the first reply, let the model name the chat. A name the user chose stays.
+async function maybeAutoTitle(){
+  if (!config || config.auto_title === false || !currentChatId) return;
+  if (history.filter(m => m.role === 'assistant').length !== 1) return;
+  const id = currentChatId;
+  const fallback = autoTitle();
+  if (currentChatTitle && currentChatTitle !== fallback) return;
+  const messages = history.filter(m => !m.pending && !m.hidden).slice(0, 2).map(wireMsg);
+  try {
+    const res = await fetch('/api/title', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messages }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || res.status);
+    if (!data.title) return;
+    if (currentChatId === id){
+      if (currentChatTitle && currentChatTitle !== fallback) return;    // renamed meanwhile
+      if (saveTimer) await flushSave();
+      currentChatTitle = data.title;
+    }
+    while (saveInFlight) await new Promise(r => setTimeout(r, 25));
+    await fetch('/api/chats/' + id, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: data.title, if_title: fallback }),
+    });
+    logEvent('save', 'Named the chat "' + data.title + '"');
+    loadChatList();
+  } catch (e){
+    logEvent('error', 'Automatic title failed: ' + e.message);
+  }
+}
+
 async function saveCurrentChat(){
   if (!currentChatId) return;
   if (saveInFlight){ saveQueued = true; return; }
@@ -3845,7 +3980,7 @@ function renderChatList(){
   }
   for (const c of filtered){
     const item = document.createElement('div');
-    item.className = 'chat-item' + (c.id === currentChatId ? ' active' : '');
+    item.className = 'chat-item' + (c.id === currentChatId ? ' active' : '') + (c.pinned ? ' pinned' : '');
     item.dataset.id = c.id;
 
     const title = document.createElement('div');
@@ -3888,6 +4023,7 @@ function renderChatList(){
 
     const actions = document.createElement('div');
     actions.className = 'chat-actions';
+    actBtn(actions, c.pinned ? 'Unpin' : 'Pin', (e) => { e.stopPropagation(); togglePin(c); });
     actBtn(actions, 'Rename', (e) => { e.stopPropagation(); renameChat(c.id, c.title); });
     actBtn(actions, 'Organize', (e) => { e.stopPropagation(); organizeChat(c); });
     actBtn(actions, 'Delete', (e) => { e.stopPropagation(); deleteChat(c.id); }, 'danger');
@@ -4478,6 +4614,7 @@ async function generate(opts = {}){
         updateLearned({ ttft: ttft / 1000, tps: genTps, out: count, inp: finalSent });
       }
       scheduleSave();
+      maybeAutoTitle();
     } else {
       if (!isRegenerate){
         const k = history.indexOf(m);
@@ -4849,6 +4986,7 @@ function finishPick(sess){
   setHint('', '');
   refreshUI();
   scheduleSave();
+  if (d.type === 'choose') maybeAutoTitle();
   focusComposer();
 }
 
@@ -5279,6 +5417,21 @@ $('folderFilter').onchange = e => {
   folderFilter = v === 'all' ? null : v === 'none' ? '' : v.slice(2);
   renderChatList();
 };
+
+async function togglePin(c){
+  try {
+    const res = await fetch('/api/chats/' + c.id, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pinned: !c.pinned }),
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    loadChatList();
+  } catch (e){
+    logEvent('error', 'Pin failed: ' + e.message);
+    toast('Could not pin the chat', 'error');
+  }
+}
 
 let orgChatId = null;
 function organizeChat(c){
