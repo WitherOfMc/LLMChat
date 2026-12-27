@@ -3437,6 +3437,13 @@ function setTabState(state){
   paintFavicon();
 }
 
+// Coming back to the tab means the finished reply has been seen: clear the green square.
+function clearDoneMark(){
+  if (tabState === 'done' && !document.hidden) setTabState('');
+}
+window.addEventListener('focus', clearDoneMark);
+document.addEventListener('visibilitychange', clearDoneMark);
+
 function setBusy(b){
   if (b){ tabFailed = false; setTabState('busy'); }
   else if (tabState === 'busy') setTabState(tabFailed ? 'error' : 'done');
