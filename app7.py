@@ -3305,15 +3305,36 @@ function setHint(left, right){
   $('hintLeft').textContent = left || '';
   $('hintRight').textContent = right || '';
 }
-// Coloured square in front of the tab name: generating / finished / failed.
-const TAB_TITLE = document.title;
-const TAB_MARKS = { busy: '🟧 ', done: '🟩 ', error: '🟥 ' };
+// Coloured square on the favicon: generating / finished / failed.
+const TAB_COLORS = { busy: '#f97316', done: '#22c55e', error: '#ef4444' };
 let tabState = '';
 let tabFailed = false;        // an error was shown since generating started
+const favicon = document.querySelector('link[rel="icon"]');
+const faviconImg = new Image();
+faviconImg.onload = () => paintFavicon();
+faviconImg.src = '/favicon.ico';
+
+function paintFavicon(){
+  let href = '/favicon.ico', type = 'image/x-icon';
+  const color = TAB_COLORS[tabState];
+  if (color && faviconImg.complete && faviconImg.naturalWidth){
+    const c = document.createElement('canvas');
+    c.width = c.height = 64;
+    const g = c.getContext('2d');
+    g.drawImage(faviconImg, 0, 0, 64, 64);
+    g.fillStyle = '#fff';                 // thin border so it stands out on the icon
+    g.fillRect(32, 32, 32, 32);
+    g.fillStyle = color;
+    g.fillRect(36, 36, 28, 28);
+    href = c.toDataURL('image/png'); type = 'image/png';
+  }
+  favicon.type = type;
+  favicon.href = href;
+}
 
 function setTabState(state){
   tabState = state;
-  document.title = (TAB_MARKS[state] || '') + TAB_TITLE;
+  paintFavicon();
 }
 
 function setBusy(b){
