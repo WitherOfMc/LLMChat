@@ -2,7 +2,7 @@
 
 A local chat app for OpenAI-compatible APIs, with saved chats and a five-page notepad.
 
-- Attach images, PDFs and text files (images and PDFs need a model that can read them)
+- Attach images, PDFs and text files (images need a model that can see them; PDFs are sent as text)
 - Organize saved chats with folders and tags
 - Pin chats to the top, and let the model title new chats
 - Set the model's thinking (auto, off, low, high, max) and read its reasoning

@@ -2,7 +2,7 @@
 Fast streaming chat frontend for any OpenAI-compatible LLM API.
 
 Install:
-    pip install fastapi "uvicorn[standard]" httpx
+    pip install fastapi "uvicorn[standard]" httpx pypdf
 
 Run:
     python app.py        then open http://127.0.0.1:8000
@@ -85,7 +85,8 @@ Notepad:
 
 Attachments:
   - add images, PDFs and text files with the paperclip button, by pasting or by
-    dropping them on the chat; images and PDFs need a model that can read them
+    dropping them on the chat; images need a model that can see them, PDFs are
+    sent as their text (pictures and scanned pages in them are not)
 
 Organising:
   - every chat can have one folder and any number of tags ("Organize" on the chat),
@@ -124,16 +125,20 @@ Performance notes:
 """
 
 import asyncio
+import base64
+import io
 import json
 import os
 import re
 import sys
 import time
 from contextlib import asynccontextmanager
+from functools import lru_cache
 from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, Request
+from pypdf import PdfReader
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 
 # Data lives next to the script, or next to the .exe when packaged (PyInstaller
@@ -389,9 +394,40 @@ def extract_attachments(m: dict) -> list:
     return [a for a in atts if isinstance(a, dict) and isinstance(a.get("data"), str) and a["data"]]
 
 
+MAX_PDF_CHARS = 500_000
+
+
+@lru_cache(maxsize=16)
+def pdf_text(data_url: str) -> str:
+    """The text of a PDF given as a base64 data URL. Raises ValueError with a
+    message for the user if there is nothing that can be sent."""
+    try:
+        raw = base64.b64decode(data_url.split(",", 1)[1])
+        reader = PdfReader(io.BytesIO(raw))
+        if reader.is_encrypted and not reader.decrypt(""):
+            raise ValueError("is password protected")
+        pages, size = [], 0
+        for page in reader.pages:
+            pages.append((page.extract_text() or "").strip())
+            size += len(pages[-1])
+            if size > MAX_PDF_CHARS:
+                raise ValueError("has too much text to send")
+    except ValueError as e:
+        if str(e).startswith(("is ", "has ")):
+            raise
+        raise ValueError("is not a readable PDF") from e
+    except Exception as e:  # pypdf raises many types for damaged files
+        raise ValueError("is not a readable PDF") from e
+    if not any(pages):
+        raise ValueError("has no text (it may be a scan), attach screenshots of the pages instead")
+    text = "\n\n".join(f"[Page {n}]\n{t}" for n, t in enumerate(pages, 1) if t)
+    # lone surrogates from odd fonts cannot be sent or saved
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
 def wire_content(m: dict):
     """What the API gets for one message: a string, or a list of parts if it has
-    images or PDFs. Text files are pasted into the text, so any model can read them."""
+    images. Text files and PDFs are pasted into the text, so any model can read them."""
     text = extract_content(m)
     if m.get("role") != "user":
         return text
@@ -400,12 +436,16 @@ def wire_content(m: dict):
     for a in extract_attachments(m):
         kind, data = a.get("kind"), a["data"]
         name = str(a.get("name") or "file")
-        if kind == "text":
+        if kind == "pdf" and data.startswith("data:application/pdf"):
+            # saved by an earlier version, which kept the file itself
+            try:
+                data = pdf_text(data)
+            except ValueError as e:
+                data = f"(This PDF could not be included: it {e}.)"
+        if kind in ("text", "pdf"):
             texts.append(f'<file name="{name}">\n{data}\n</file>')
         elif kind == "image" and data.startswith("data:image/"):
             parts.append({"type": "image_url", "image_url": {"url": data}})
-        elif kind == "pdf" and data.startswith("data:application/pdf"):
-            parts.append({"type": "file", "file": {"filename": name, "file_data": data}})
     joined = "\n\n".join(texts)
     if not parts:
         return joined
@@ -1169,6 +1209,16 @@ async def put_notepad(request: Request):
         except (OSError, UnicodeError) as e:
             return JSONResponse({"error": f"Could not write notepad: {e}"}, status_code=500)
     return JSONResponse({"ok": True})
+
+
+@app.post("/api/pdf")
+async def read_pdf(request: Request):
+    body = await request.json()
+    data = str(body.get("data") or "") if isinstance(body, dict) else ""
+    try:
+        return JSONResponse({"text": await asyncio.to_thread(pdf_text, data)})
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
 
 
 @app.post("/api/chat")
@@ -2413,8 +2463,8 @@ function estimateSentTokens(messages){
   for (const m of messages) {
     if (m.hidden) continue;
     chars += extract_text(m).length;
-    // rough guess for files: text counts as characters, an image or PDF as ~800 tokens
-    for (const a of getAttachments(m)) chars += a.kind === 'text' ? a.data.length : 3200;
+    // rough guess for files: text counts as characters, an image as ~800 tokens
+    for (const a of getAttachments(m)) chars += a.kind === 'image' || a.data.startsWith('data:') ? 3200 : a.data.length;
   }
   const activeCount = messages.filter(m => !m.hidden).length;
   return Math.ceil(chars / 4) + activeCount * 4 + 3;
@@ -5408,8 +5458,15 @@ async function fileToAttachment(file){
   if (isImage || isPdf){
     if (file.size > MAX_FILE_BYTES) throw new Error('is larger than 10 MB');
     if (isImage) return { kind: 'image', name, data: await imageData(file) };
-    const data = await readDataUrl(file);
-    return { kind: 'pdf', name, data: data.replace(/^data:[^;,]*/, 'data:application/pdf') };
+    const url = (await readDataUrl(file)).replace(/^data:[^;,]*/, 'data:application/pdf');
+    const res = await fetch('/api/pdf', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ data: url }),
+    });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(out.error || 'could not be read');
+    return { kind: 'pdf', name, data: out.text };
   }
   if (file.size > MAX_TEXT_BYTES) throw new Error('is larger than 500 KB of text');
   let text;
