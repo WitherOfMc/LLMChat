@@ -176,6 +176,7 @@ DEFAULTS = {
     "active_profile": "A",
     "system_prompt_enabled": True,
     "auto_title": True,
+    "confirm_delete": True,
     "profiles": {
         "A": _profile_defaults(
             "",
@@ -208,6 +209,7 @@ def load_config() -> dict:
         "active_profile": "A",
         "system_prompt_enabled": True,
         "auto_title": True,
+        "confirm_delete": True,
         "profiles": {letter: dict(DEFAULTS["profiles"][letter]) for letter in PROFILE_LETTERS},
     }
     try:
@@ -232,6 +234,7 @@ def load_config() -> dict:
         if "system_prompt_enabled" in data:
             cfg["system_prompt_enabled"] = bool(data["system_prompt_enabled"])
         cfg["auto_title"] = bool(data.get("auto_title", True))
+        cfg["confirm_delete"] = bool(data.get("confirm_delete", True))
         return cfg
 
     flat_keys = set(PROFILE_FIELDS)
@@ -294,6 +297,7 @@ def sanitize_config(body: dict, cur: dict) -> dict:
         "active_profile": cur["active_profile"],
         "system_prompt_enabled": bool(cur.get("system_prompt_enabled", True)),
         "auto_title": bool(cur.get("auto_title", True)),
+        "confirm_delete": bool(cur.get("confirm_delete", True)),
         "profiles": {k: dict(v) for k, v in cur["profiles"].items()},
     }
     if "active_profile" in body:
@@ -304,6 +308,8 @@ def sanitize_config(body: dict, cur: dict) -> dict:
         new["system_prompt_enabled"] = bool(body["system_prompt_enabled"])
     if "auto_title" in body:
         new["auto_title"] = bool(body["auto_title"])
+    if "confirm_delete" in body:
+        new["confirm_delete"] = bool(body["confirm_delete"])
     target = str(body.get("profile") or new["active_profile"]).upper()
     if target not in PROFILE_LETTERS:
         target = new["active_profile"]
@@ -332,6 +338,7 @@ def public_view(cfg: dict) -> dict:
         "system_prompt_enabled": bool(cfg.get("system_prompt_enabled", True)),
         "profiles": {k: public_profile(v) for k, v in cfg["profiles"].items()},
         "auto_title": bool(cfg.get("auto_title", True)),
+        "confirm_delete": bool(cfg.get("confirm_delete", True)),
         "config_exists": CONFIG_PATH.exists(),
     }
 
@@ -1950,6 +1957,7 @@ HTML = r"""<!doctype html>
       <legend>Chats</legend>
       <label class="check"><input type="checkbox" id="autoTitle">Name new chats automatically</label>
       <p class="desc" style="margin-top:6px">After the first reply the model writes a short title. This is one extra request. Applies to all profiles.</p>
+      <label class="check"><input type="checkbox" id="confirmDelete">Ask before deleting chats and messages</label>
     </fieldset>
 
     <fieldset>
@@ -2520,26 +2528,37 @@ function paintProfileSwitcher(){
   paintSysToggle();
   paintThink();
   $('autoTitle').checked = config.auto_title !== false;
+  $('confirmDelete').checked = config.confirm_delete !== false;
 }
 
-$('autoTitle').onchange = async e => {
-  const on = e.target.checked;
-  try {
-    const res = await fetch('/api/config', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ auto_title: on }),
-    });
-    const c = await res.json();
-    if (!res.ok) throw new Error(c.error || res.status);
-    config = c;
-    toast('Automatic titles ' + (on ? 'on' : 'off'), 'info', 1600);
-  } catch (err){
-    e.target.checked = !on;
-    logEvent('error', 'Could not change automatic titles: ' + err.message);
-    toast('Could not save that setting', 'error');
-  }
-};
+// A checkbox that is saved as soon as it is clicked (shared by all profiles).
+function bindSwitch(id, key, label){
+  $(id).onchange = async e => {
+    const on = e.target.checked;
+    try {
+      const res = await fetch('/api/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ [key]: on }),
+      });
+      const c = await res.json();
+      if (!res.ok) throw new Error(c.error || res.status);
+      config = c;
+      toast(label + (on ? ' on' : ' off'), 'info', 1600);
+    } catch (err){
+      e.target.checked = !on;
+      logEvent('error', 'Could not change "' + label + '": ' + err.message);
+      toast('Could not save that setting', 'error');
+    }
+  };
+}
+bindSwitch('autoTitle', 'auto_title', 'Automatic titles');
+bindSwitch('confirmDelete', 'confirm_delete', 'Delete confirmation');
+
+// True if the deletion may go ahead.
+function confirmDelete(question){
+  return (config && config.confirm_delete === false) || confirm(question);
+}
 
 function thinkMode(){
   const p = activeProfile();
@@ -3051,6 +3070,8 @@ function deleteMsg(id){
   if (controller) return;
   const i = byId(id);
   if (i < 0) return;
+  const many = history[i].versions && history[i].versions.length > 1;
+  if (!confirmDelete('Delete this message' + (many ? ' and all its versions' : '') + '? This cannot be undone.')) return;
   history.splice(i, 1);
   const row = rowOf(id);
   if (row) row.remove();
@@ -3860,7 +3881,7 @@ async function openChat(id){
 }
 
 async function deleteChat(id){
-  if (!confirm('Delete this chat? This cannot be undone.')) return;
+  if (!confirmDelete('Delete this chat? This cannot be undone.')) return;
   if (saveTimer){ clearTimeout(saveTimer); saveTimer = null; }
   while (saveInFlight) await new Promise(r => setTimeout(r, 25));
   const wasCurrent = currentChatId === id;
