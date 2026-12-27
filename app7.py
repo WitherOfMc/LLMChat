@@ -2934,6 +2934,8 @@ function showRowMeta(m, tokens, durationMs, ttftMs){
 }
 
 function addError(text){
+  tabFailed = true;
+  if (tabState !== 'busy') setTabState('error');
   const row = document.createElement('div');
   row.className = 'row error';
   const d = document.createElement('div');
@@ -3303,7 +3305,20 @@ function setHint(left, right){
   $('hintLeft').textContent = left || '';
   $('hintRight').textContent = right || '';
 }
+// Coloured square in front of the tab name: generating / finished / failed.
+const TAB_TITLE = document.title;
+const TAB_MARKS = { busy: '🟧 ', done: '🟩 ', error: '🟥 ' };
+let tabState = '';
+let tabFailed = false;        // an error was shown since generating started
+
+function setTabState(state){
+  tabState = state;
+  document.title = (TAB_MARKS[state] || '') + TAB_TITLE;
+}
+
 function setBusy(b){
+  if (b){ tabFailed = false; setTabState('busy'); }
+  else if (tabState === 'busy') setTabState(tabFailed ? 'error' : 'done');
   $('btnSend').disabled = b;
   $('btnMulti').disabled = b;
   $('btnStop').style.display = b ? '' : 'none';
@@ -3627,6 +3642,7 @@ async function flushSave(){
 }
 
 function clearHistoryView(){
+  setTabState('');
   history = [];
   wrap.innerHTML = '';
   setHint('', '');
@@ -4696,6 +4712,7 @@ async function runPickRound(sess){
   sess.reqMsgs = withInstruction(sess.baseMsgs, sess.instruction);
   sess.sentEst = estimateSentTokens(sess.reqMsgs);
 
+  setTabState('busy');
   sess.generating = true; sess.stopped = false; sess.decision = null; sess.cur = null;
   sess.cands = Array.from({ length: sess.n }, (_, i) => newCandidate(i));
   buildPickCards(sess);
@@ -4728,6 +4745,7 @@ async function runPickRound(sess){
   sess.cands.forEach(paintPickCard);
   updatePickHead(sess);
   const ready = sess.cands.filter(candChoosable).length;
+  setTabState(!ready && sess.cands.some(c => c.status === 'failed') ? 'error' : 'done');
   setRail({ state: ready ? 'done' : null, eta: '—', etaSub: ready + ' ready', progress: ready ? 100 : 0 });
   logEvent('done', 'Best-of-' + sess.n + ' finished — ' + ready + ' usable');
   if (sess.decision) finishPick(sess);
