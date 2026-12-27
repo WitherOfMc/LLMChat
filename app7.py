@@ -104,6 +104,7 @@ Pinned chats and titles:
   - after the first reply the model writes a short title (one extra request to the
     active profile); it can be switched off in Settings and never replaces a name
     you chose
+  - the ✨ button on a saved chat does the same on demand, for any chat
 
 Continue:
   - "Continue" on a reply carries on where it stopped, as a new version
@@ -1674,6 +1675,10 @@ HTML = r"""<!doctype html>
   #chatList .chat-item.pinned .chat-title::before{content:"📌 "}
   #chatList .chat-actions{gap:0}
   #chatList .chat-actions button{padding:2px 5px}
+  .chat-autoname{position:absolute;top:6px;right:6px;padding:1px 6px;font-size:12px;background:var(--bg);opacity:0;pointer-events:none}
+  #chatList .chat-item:hover .chat-autoname,#chatList .chat-item:focus-within .chat-autoname,.chat-autoname.busy{opacity:1;pointer-events:auto}
+  #chatList .chat-item:hover .chat-title{padding-right:28px}
+  @media (hover:none){.chat-autoname{opacity:1;pointer-events:auto}#chatList .chat-title{padding-right:28px}}
   .check{flex-direction:row;align-items:center;gap:8px;cursor:pointer}
   .check input{width:auto;margin:0;flex:none}
   .chat-labels{display:flex;flex-wrap:wrap;gap:4px;margin-top:5px}
@@ -3749,6 +3754,63 @@ function autoTitle(){
   return (t.slice(0, 60) || 'Untitled') + (t.length > 60 ? '…' : '');
 }
 
+// Ask the model for a title based on the first message and the reply to it.
+async function requestTitle(list){
+  const messages = list.filter(m => !m.pending && !m.hidden).slice(0, 2).map(wireMsg);
+  if (!messages.length) return '';
+  const res = await fetch('/api/title', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ messages }),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || res.status);
+  return data.title || '';
+}
+
+// Save a title. With ifTitle it only replaces that exact old title.
+async function storeTitle(id, title, ifTitle){
+  if (currentChatId === id){
+    if (saveTimer) await flushSave();
+    currentChatTitle = title;
+  }
+  while (saveInFlight) await new Promise(r => setTimeout(r, 25));
+  const res = await fetch('/api/chats/' + id, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title, if_title: ifTitle }),
+  });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  logEvent('save', 'Named the chat "' + title + '"');
+  loadChatList();
+}
+
+// The ✨ button: name any saved chat on demand, whatever the setting says.
+const namingChats = new Set();
+async function autoNameChat(id){
+  if (namingChats.has(id)) return;
+  namingChats.add(id);
+  renderChatList();
+  try {
+    let list = history;
+    if (id !== currentChatId){
+      const res = await fetch('/api/chats/' + id);
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      list = deserializeList((await res.json()).messages);
+    }
+    const title = await requestTitle(list);
+    if (!title) throw new Error('the model returned no title');
+    await storeTitle(id, title);
+    toast('Renamed to "' + title + '"', 'success');
+  } catch (e){
+    logEvent('error', 'Naming the chat failed: ' + e.message);
+    toast('Could not name the chat: ' + e.message, 'error', 4000);
+  } finally {
+    namingChats.delete(id);
+    renderChatList();
+  }
+}
+
 // After the first reply, let the model name the chat. A name the user chose stays.
 async function maybeAutoTitle(){
   if (!config || config.auto_title === false || !currentChatId) return;
@@ -3756,29 +3818,13 @@ async function maybeAutoTitle(){
   const id = currentChatId;
   const fallback = autoTitle();
   if (currentChatTitle && currentChatTitle !== fallback) return;
-  const messages = history.filter(m => !m.pending && !m.hidden).slice(0, 2).map(wireMsg);
   try {
-    const res = await fetch('/api/title', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ messages }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || res.status);
-    if (!data.title) return;
+    const title = await requestTitle(history);
+    if (!title) return;
     if (currentChatId === id){
       if (currentChatTitle && currentChatTitle !== fallback) return;    // renamed meanwhile
-      if (saveTimer) await flushSave();
-      currentChatTitle = data.title;
     }
-    while (saveInFlight) await new Promise(r => setTimeout(r, 25));
-    await fetch('/api/chats/' + id, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title: data.title, if_title: fallback }),
-    });
-    logEvent('save', 'Named the chat "' + data.title + '"');
-    loadChatList();
+    await storeTitle(id, title, fallback);
   } catch (e){
     logEvent('error', 'Automatic title failed: ' + e.message);
   }
@@ -4056,6 +4102,11 @@ function renderChatList(){
     actBtn(actions, 'Organize', (e) => { e.stopPropagation(); organizeChat(c); });
     actBtn(actions, 'Delete', (e) => { e.stopPropagation(); deleteChat(c.id); }, 'danger');
     item.appendChild(actions);
+
+    const naming = namingChats.has(c.id);
+    const star = actBtn(item, naming ? '⏳' : '✨', (e) => { e.stopPropagation(); autoNameChat(c.id); },
+                        'chat-autoname' + (naming ? ' busy' : ''));
+    star.title = 'Name this chat from its first message';
 
     item.onclick = () => openChat(c.id);
     list.appendChild(item);
