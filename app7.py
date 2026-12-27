@@ -108,6 +108,9 @@ Pinned chats and titles:
   - the ✨ button on a saved chat names it on demand, from the first or last
     exchange, the whole chat and more; "Revert" brings back the previous name
 
+Console window:
+  - prints a line for every reply and takes commands (type help); see terminal.py
+
 Continue:
   - "Continue" on a reply carries on where it stopped, as a new version
 
@@ -139,6 +142,7 @@ from pathlib import Path
 import httpx
 from fastapi import FastAPI, Request
 from pypdf import PdfReader
+import terminal
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 
 # Data lives next to the script, or next to the .exe when packaged (PyInstaller
@@ -669,6 +673,33 @@ def has_reasoning(data: str) -> bool:
         return False
 
 
+async def logged(stream, kind: str, cfg: dict):
+    """Pass a reply stream through and tell the console how it went."""
+    profile = cfg["active_profile"]
+    model = cfg["profiles"][profile]["model"]
+    t0, chars, error, finished = time.perf_counter(), 0, "", False
+    try:
+        async for chunk in stream:
+            if chunk.startswith("data:"):
+                data = chunk[5:].strip()
+                if '"error"' in data or '"retry"' in data:
+                    try:
+                        event = json.loads(data)
+                        if event.get("error"):
+                            e = event["error"]
+                            error = str(e.get("message", e) if isinstance(e, dict) else e)
+                        elif event.get("retry"):
+                            chars = 0
+                    except (ValueError, AttributeError):
+                        pass
+                chars += len(delta_text(data))
+            yield chunk
+        finished = True
+    finally:
+        terminal.record(kind, profile, model, time.perf_counter() - t0, chars,
+                        error=" ".join(error.split()), stopped=not finished)
+
+
 def err_message(r: httpx.Response) -> str:
     try:
         j = r.json()
@@ -933,7 +964,7 @@ async def refine(request: Request):
             yield sse({"error": f"Connection error: {e!r}"})
 
     return StreamingResponse(
-        gen(),
+        logged(gen(), "refine", cfg),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -1281,7 +1312,7 @@ async def chat(request: Request):
             yield sse({"retry": {"attempt": attempt, "max": max_retries, "phrase": matched}})
 
     return StreamingResponse(
-        gen(),
+        logged(gen(), "reply", cfg),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -5838,15 +5869,23 @@ if __name__ == "__main__":
     host = os.getenv("HOST", "127.0.0.1")
     port = int(os.getenv("PORT", "8000"))
     url = f"http://{host}:{port}"
+    # 0.0.0.0 means "listen everywhere"; this computer reaches itself on 127.0.0.1
+    local = f"http://127.0.0.1:{port}" if host in ("0.0.0.0", "::") else url
 
-    print(f"\n Application running at: {url}\n")
-
-    # Schedule the default web browser to open the URL after 1.5 seconds
-    threading.Timer(1.5, lambda: webbrowser.open(url)).start()
-
-    uvicorn.run(
+    server = uvicorn.Server(uvicorn.Config(
         app,
         host=host,
         port=port,
         log_level="warning",
-    )
+        timeout_graceful_shutdown=3,
+    ))
+
+    def stop():
+        server.should_exit = True
+
+    terminal.start(local, APP_DIR, CHATS_DIR, CONFIG_PATH, NOTEPAD_PATH, stop)
+
+    # Schedule the default web browser to open the URL after 1.5 seconds
+    threading.Timer(1.5, lambda: webbrowser.open(local)).start()
+
+    server.run()

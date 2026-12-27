@@ -1,6 +1,7 @@
 config.json
 chats/
 notepad.json
+backups/
 prompts.json
 *.tmp
 __pycache__/
