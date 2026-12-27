@@ -104,7 +104,8 @@ Pinned chats and titles:
   - after the first reply the model writes a short title (one extra request to the
     active profile); it can be switched off in Settings and never replaces a name
     you chose
-  - the ✨ button on a saved chat does the same on demand, for any chat
+  - the ✨ button on a saved chat names it on demand, from the first or last
+    exchange, the whole chat and more; "Revert" brings back the previous name
 
 Continue:
   - "Continue" on a reply carries on where it stopped, as a new version
@@ -479,6 +480,19 @@ def write_chat(cid: str, data: dict) -> None:
     os.replace(tmp, p)
 
 
+def title_history(data: dict) -> list:
+    old = data.get("title_history")
+    return [str(t) for t in old if t][-20:] if isinstance(old, list) else []
+
+
+def retitle(data: dict, title: str) -> None:
+    """Set a new title, keeping the old one so it can be brought back."""
+    old = str(data.get("title") or "")
+    if old and old != title:
+        data["title_history"] = (title_history(data) + [old])[-20:]
+    data["title"] = title
+
+
 def clean_folder(raw) -> str:
     return " ".join(str(raw or "").split())[:60]
 
@@ -748,25 +762,52 @@ def clean_title(raw: str) -> str:
     return line[:60]
 
 
+TITLE_PROMPT = "Write a title of at most 6 words for the conversation below, in its language."
+TITLE_STYLES = {
+    # style: (which messages to read, instruction)
+    "first": (lambda m: m[:2], TITLE_PROMPT),
+    "last": (lambda m: m[-2:], TITLE_PROMPT),
+    "all": (lambda m: m, "Write a title of at most 6 words that sums up the whole conversation below, in its language."),
+    "mine": (lambda m: [x for x in m if x[0] == "user"],
+             "Write a title of at most 6 words for what the user asked for below, in their language."),
+    "recent": (lambda m: m[-6:], "Write a title of at most 6 words for what the conversation below is about now, in its language."),
+    "short": (lambda m: m, "Write a title of 2 or 3 words for the conversation below, in its language."),
+    "emoji": (lambda m: m, "Write a title of at most 5 words for the conversation below, in its language, "
+                           "starting with one fitting emoji."),
+    "funny": (lambda m: m, "Write a playful, funny title of at most 7 words for the conversation below, in its language."),
+}
+
+
+def title_excerpt(messages: list, budget: int = 12000) -> str:
+    """The chosen messages as text, cut down so long chats stay a cheap request."""
+    if not messages:
+        return ""
+    if len(messages) > 40:          # keep the start and the newest part
+        messages = messages[:10] + messages[-30:]
+    limit = min(1500, budget // len(messages))
+    return "\n\n".join(f"{role.upper()}: {text[:limit]}" for role, text in messages)
+
+
 @app.post("/api/title")
 async def make_title(request: Request):
     """Ask the active model for a short name for a new chat."""
     body = await request.json()
     cfg = request.app.state.cfg
     p = cfg["profiles"][cfg["active_profile"]]
-    lines = []
+    pick, instruction = TITLE_STYLES.get(str(body.get("style")), TITLE_STYLES["first"])
+    messages = []
     for m in body.get("messages") or []:
         if isinstance(m, dict) and m.get("role") in ("user", "assistant"):
             text = extract_content(m) or " ".join(str(a.get("name") or "") for a in extract_attachments(m))
-            lines.append(f'{m["role"].upper()}: {text[:1500]}')
-    if not lines:
+            messages.append((m["role"], text))
+    excerpt = title_excerpt(pick(messages))
+    if not excerpt:
         return JSONResponse({"title": ""})
     payload = {
         "model": p["model"],
         "stream": False,
-        "messages": [{"role": "user", "content": (
-            "Write a title of at most 6 words for the conversation below, in its language. "
-            "Reply with the title only, without quotes.\n\n" + "\n\n".join(lines))}],
+        "messages": [{"role": "user", "content":
+                      f"{instruction} Reply with the title only, without quotes.\n\n{excerpt}"}],
     }
     # A title needs no thinking; servers that reject the setting get a second try without it.
     for extra in (thinking_param(False), {}):
@@ -900,6 +941,7 @@ async def list_chats():
                     "folder": clean_folder(data.get("folder")),
                     "tags": clean_tags(data.get("tags")),
                     "pinned": bool(data.get("pinned")),
+                    "previous_title": (title_history(data) or [""])[-1],
                 }
             )
         except (OSError, ValueError, TypeError):
@@ -1002,10 +1044,12 @@ async def put_chat(cid: str, request: Request):
     created = now
     updated = now
     folder, tags, pinned = "", [], False
+    names = {}
     try:
         old = read_chat(cid)
         folder, tags = clean_folder(old.get("folder")), clean_tags(old.get("tags"))
         pinned = bool(old.get("pinned"))
+        names = {"title": old.get("title"), "title_history": title_history(old)}
         try:
             created = int(old.get("created_at") or now)
         except (TypeError, ValueError):
@@ -1024,9 +1068,11 @@ async def put_chat(cid: str, request: Request):
         pass
 
     now = updated
+    retitle(names, title)
     data = {
         "id": cid,
         "title": title,
+        "title_history": title_history(names),
         "created_at": created,
         "updated_at": updated,
         "folder": clean_folder(body["folder"]) if "folder" in body else folder,
@@ -1064,14 +1110,20 @@ async def organize_chat(cid: str, request: Request):
             data["pinned"] = bool(body["pinned"])
         # "if_title" keeps an automatic title from replacing one the user chose meanwhile
         title = str(body.get("title") or "").strip()[:200]
-        if title and body.get("if_title", data.get("title")) == data.get("title"):
-            data["title"] = title
+        if title and ("if_title" not in body
+                      or (body["if_title"] == data.get("title") and not title_history(data))):
+            retitle(data, title)
+        if body.get("revert_title"):
+            names = title_history(data)
+            if names:
+                data["title"] = names.pop()
+                data["title_history"] = names
         write_chat(cid, data)
     except FileNotFoundError:
         return JSONResponse({"error": "Not found"}, status_code=404)
     except (OSError, ValueError) as e:
         return JSONResponse({"error": str(e)}, status_code=500)
-    return JSONResponse({"ok": True})
+    return JSONResponse({"ok": True, "title": data.get("title")})
 
 
 @app.delete("/api/chats/{cid}")
@@ -1679,6 +1731,11 @@ HTML = r"""<!doctype html>
   #chatList .chat-item:hover .chat-autoname,#chatList .chat-item:focus-within .chat-autoname,.chat-autoname.busy{opacity:1;pointer-events:auto}
   #chatList .chat-item:hover .chat-title{padding-right:28px}
   @media (hover:none){.chat-autoname{opacity:1;pointer-events:auto}#chatList .chat-title{padding-right:28px}}
+  .name-options{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .name-options button{display:flex;flex-direction:column;align-items:flex-start;text-align:left;gap:2px;font-size:13px;font-weight:600}
+  .name-options button small{font-weight:400;font-size:11.5px;color:var(--muted)}
+  #nameRevert{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  @media (max-width:520px){.name-options{grid-template-columns:1fr}}
   .check{flex-direction:row;align-items:center;gap:8px;cursor:pointer}
   .check input{width:auto;margin:0;flex:none}
   .chat-labels{display:flex;flex-wrap:wrap;gap:4px;margin-top:5px}
@@ -2026,6 +2083,17 @@ HTML = r"""<!doctype html>
     <div class="mbody">
       <p class="desc" id="pvNote"></p>
       <pre id="pvText"></pre>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="nameModal">
+  <div class="card small">
+    <div class="mhead"><h2>Name this chat</h2><button id="nameClose" class="subtle">Close</button></div>
+    <div class="mbody">
+      <p class="desc" id="nameCurrent"></p>
+      <div class="name-options" id="nameOptions"></div>
+      <div class="dlg-actions"><button id="nameRevert" type="button">↩ Revert</button></div>
     </div>
   </div>
 </div>
@@ -3754,14 +3822,15 @@ function autoTitle(){
   return (t.slice(0, 60) || 'Untitled') + (t.length > 60 ? '…' : '');
 }
 
-// Ask the model for a title based on the first message and the reply to it.
-async function requestTitle(list){
-  const messages = list.filter(m => !m.pending && !m.hidden).slice(0, 2).map(wireMsg);
+// Ask the model for a title. The style says which messages it reads and how.
+async function requestTitle(list, style = 'first'){
+  const messages = list.filter(m => !m.pending && !m.hidden)
+    .map(m => ({ role: m.role, content: msgLabel(m) }));      // text only, no file data
   if (!messages.length) return '';
   const res = await fetch('/api/title', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ messages }),
+    body: JSON.stringify({ messages, style }),
   });
   const data = await res.json();
   if (!res.ok) throw new Error(data.error || res.status);
@@ -3787,7 +3856,7 @@ async function storeTitle(id, title, ifTitle){
 
 // The ✨ button: name any saved chat on demand, whatever the setting says.
 const namingChats = new Set();
-async function autoNameChat(id){
+async function autoNameChat(id, style){
   if (namingChats.has(id)) return;
   namingChats.add(id);
   renderChatList();
@@ -3798,7 +3867,7 @@ async function autoNameChat(id){
       if (!res.ok) throw new Error('HTTP ' + res.status);
       list = deserializeList((await res.json()).messages);
     }
-    const title = await requestTitle(list);
+    const title = await requestTitle(list, style);
     if (!title) throw new Error('the model returned no title');
     await storeTitle(id, title);
     toast('Renamed to "' + title + '"', 'success');
@@ -3810,6 +3879,64 @@ async function autoNameChat(id){
     renderChatList();
   }
 }
+
+const NAME_STYLES = [
+  ['first',  'First text',      'The first message and its reply'],
+  ['last',   'Last text',       'The newest message and reply'],
+  ['all',    'Summary of all',  'The whole conversation'],
+  ['mine',   'My messages',     'Only what you wrote'],
+  ['recent', 'Recent topic',    'The last few messages'],
+  ['short',  'Very short',      '2 or 3 words'],
+  ['emoji',  'With an emoji',   'A fitting emoji in front'],
+  ['funny',  'Funny',           'A playful title'],
+];
+let nameChatId = null;
+
+function openNameDialog(c){
+  nameChatId = c.id;
+  $('nameCurrent').textContent = 'Now: ' + (c.title || 'Untitled') + '. Base the new name on:';
+  const revert = $('nameRevert');
+  revert.disabled = !c.previous_title;
+  revert.textContent = c.previous_title ? '↩ Revert to “' + c.previous_title + '”' : '↩ Nothing to revert yet';
+  $('nameModal').classList.add('open');
+}
+
+$('nameOptions').append(...NAME_STYLES.map(([style, label, about]) => {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.dataset.style = style;
+  const small = document.createElement('small');
+  small.textContent = about;
+  b.append(label, small);
+  b.onclick = () => {
+    $('nameModal').classList.remove('open');
+    autoNameChat(nameChatId, style);
+  };
+  return b;
+}));
+$('nameClose').onclick = () => $('nameModal').classList.remove('open');
+
+$('nameRevert').onclick = async () => {
+  const id = nameChatId;
+  $('nameModal').classList.remove('open');
+  try {
+    if (id === currentChatId && saveTimer) await flushSave();
+    while (saveInFlight) await new Promise(r => setTimeout(r, 25));
+    const res = await fetch('/api/chats/' + id, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ revert_title: true }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || res.status);
+    if (id === currentChatId) currentChatTitle = data.title;
+    toast('Back to "' + data.title + '"', 'success');
+    loadChatList();
+  } catch (e){
+    logEvent('error', 'Revert failed: ' + e.message);
+    toast('Could not revert the name', 'error');
+  }
+};
 
 // After the first reply, let the model name the chat. A name the user chose stays.
 async function maybeAutoTitle(){
@@ -4104,9 +4231,9 @@ function renderChatList(){
     item.appendChild(actions);
 
     const naming = namingChats.has(c.id);
-    const star = actBtn(item, naming ? '⏳' : '✨', (e) => { e.stopPropagation(); autoNameChat(c.id); },
+    const star = actBtn(item, naming ? '⏳' : '✨', (e) => { e.stopPropagation(); openNameDialog(c); },
                         'chat-autoname' + (naming ? ' busy' : ''));
-    star.title = 'Name this chat from its first message';
+    star.title = 'Name this chat, or revert its name';
 
     item.onclick = () => openChat(c.id);
     list.appendChild(item);
@@ -5576,7 +5703,7 @@ document.addEventListener('keydown', e => {
     return;
   }
   if (e.key === 'Escape'){
-    for (const id of ['modal', 'orgModal']){
+    for (const id of ['modal', 'orgModal', 'nameModal']){
       if ($(id).classList.contains('open')){ $(id).classList.remove('open'); return; }
     }
   }
