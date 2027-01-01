@@ -23,6 +23,12 @@ Optional env vars (first-run defaults / to relocate files):
     LLM_BASE_URL_C, LLM_API_KEY_C, LLM_MODEL_C,
     LLM_CONFIG (path to json file), LLM_CHATS_DIR, LLM_NOTEPAD, HOST, PORT
 
+Temporary chat:
+  - the "Temp" header button starts a chat that is never written to chats/, never
+    listed or searched, and gets no automatic title. Leaving it (Temp, New, opening
+    a chat) or reloading the page discards it. Text put in the greeting / tag boxes
+    during a temporary chat is not remembered either.
+
 Chat features:
   - GREETING STARTER (new chat screen): paste a character profile into a box and
     press one of four greeting buttons (introduces herself / teases {{user}} /
@@ -1424,6 +1430,11 @@ HTML = r"""<!doctype html>
   .sys-toggle.on .dot{background:var(--ok)}
   .sys-toggle.on:hover:not(:disabled){border-color:var(--ok)}
 
+  /* temporary chat */
+  #btnTemp.active{background:var(--accent);border-color:var(--accent);color:#fff}
+  #tempBar{display:none;padding:6px 16px;font-size:12.5px;text-align:center;color:var(--accent);background:rgba(124,58,237,.12);border-bottom:1px dashed var(--accent)}
+  body.temp-chat #tempBar{display:block}
+
   /* profile switcher */
   .prof-switch{display:flex;align-items:center;gap:2px;background:var(--card);border:1px solid var(--border);border-radius:8px;padding:2px}
   .prof-switch button{
@@ -1888,8 +1899,10 @@ HTML = r"""<!doctype html>
   <button id="btnConsole" title="Toggle console (Ctrl/Cmd+`)"><span class="icon">&gt;_</span>Console</button>
   <button class="subtle" id="btnPreview" title="Show exactly what gets sent to the API"><span class="icon">{ }</span>Request</button>
   <button class="subtle" id="btnSettings" title="Settings (Ctrl/Cmd+,)"><span class="icon">⚙</span>Settings</button>
+  <button id="btnTemp" title="Temporary chat: nothing is saved" aria-pressed="false"><span class="icon">◌</span>Temp</button>
   <button class="primary" id="btnNew" title="Start a new chat"><span class="icon">+</span>New</button>
 </header>
+<div id="tempBar">Temporary chat: it is not saved, and is discarded when you leave it or reload the page.</div>
 
 <div id="workarea">
 <div id="leftDock">
@@ -2207,6 +2220,8 @@ let editingProfile = "A";     // which profile is showing in the settings panel
 // persistence state
 let currentChatId = null;
 let currentChatTitle = '';
+let tempChat = false;         // true: the open chat only lives in this page
+let tempSnapshot = null;      // greeting / tag boxes as they were before the temporary chat
 let saveTimer = null;
 let saveInFlight = false;
 let saveQueued = false;
@@ -3701,6 +3716,7 @@ function loadGreet(){
   } catch {}
 }
 function saveGreet(){
+  if (tempChat) return;
   try { localStorage.setItem(GREET_KEY, JSON.stringify(Object.assign({ ver: GREET_VER }, greet))); } catch {}
 }
 
@@ -3837,6 +3853,7 @@ const tags = Object.assign({ profile: '' }, TAG_DEFAULTS);
 const TAG_BOXES = { profile: 'tProfile', instr: 'tInstr', example: 'tExample' };
 
 function saveTags(){
+  if (tempChat) return;
   try { localStorage.setItem(TAG_KEY, JSON.stringify(tags)); } catch {}
 }
 function paintTags(){
@@ -3888,7 +3905,7 @@ function genId(){
 }
 
 function ensureChatId(){
-  if (!currentChatId){
+  if (!currentChatId && !tempChat){
     currentChatId = genId();
     currentChatTitle = '';
     newChatFolder = folderFilter || '';      // a chat started while viewing a folder goes there
@@ -4090,9 +4107,56 @@ function clearHistoryView(){
   updateTOC();
 }
 
-async function newChat(){
-  if (controller) return;
+function paintTemp(){
+  document.body.classList.toggle('temp-chat', tempChat);
+  $('btnTemp').classList.toggle('active', tempChat);
+  $('btnTemp').setAttribute('aria-pressed', String(tempChat));
+}
+
+// True if the open chat may be left (asks before throwing away a temporary one).
+function mayLeaveChat(){
+  return !tempChat || !history.length || confirmDelete('Discard this temporary chat? It cannot be recovered.');
+}
+
+function endTemp(){
+  if (!tempChat) return;
+  tempChat = false;
+  Object.assign(greet, tempSnapshot.greet);
+  Object.assign(tags, tempSnapshot.tags);
+  $('gProfile').value = greet.profile;
+  $('gStyle').value = greet.style;
+  $('gExample').value = greet.example;
+  greet.texts.forEach((t, i) => { $('gText' + i).value = t; });
+  paintTags();
+  updateGreetNote();
+  tempSnapshot = null;
+  paintTemp();
+}
+
+async function startTemp(){
+  if (controller){ toast('Stop the current stream first', 'warn'); return; }
+  // finish saving the chat we are leaving
   await flushSave();
+  while (saveInFlight) await new Promise(r => setTimeout(r, 25));
+  if (controller || tempChat) return;
+  tempSnapshot = { greet: { ...greet, texts: greet.texts.slice() }, tags: { ...tags } };
+  tempChat = true;
+  currentChatId = null;
+  currentChatTitle = '';
+  newChatFolder = '';
+  try { localStorage.removeItem('lastChatId'); } catch {}
+  clearHistoryView();
+  paintTemp();
+  loadChatList();
+  $('chatsPanel').classList.remove('open');
+  logEvent('info', 'Temporary chat started (nothing will be saved)');
+  focusComposer();
+}
+
+async function newChat(){
+  if (controller || !mayLeaveChat()) return;
+  await flushSave();
+  endTemp();
   currentChatId = null;
   currentChatTitle = '';
   newChatFolder = '';
@@ -4107,11 +4171,13 @@ async function newChat(){
 async function openChat(id){
   if (controller) return;
   if (currentChatId === id){ $('chatsPanel').classList.remove('open'); return; }
+  if (!mayLeaveChat()) return;
   await flushSave();
   try {
     const res = await fetch('/api/chats/' + id);
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const data = await res.json();
+    endTemp();
     history = deserializeList(data.messages);
     currentChatId = id;
     currentChatTitle = data.title || '';
@@ -4397,6 +4463,12 @@ function initChatsPanel(){
 }
 
 $('btnNew').onclick = newChat;
+$('btnTemp').onclick = () => { if (tempChat) newChat(); else startTemp(); };
+window.addEventListener('beforeunload', e => {
+  if (!tempChat || !history.length) return;
+  e.preventDefault();
+  e.returnValue = '';
+});
 $('btnNewChat').onclick = newChat;
 $('chatSearch').addEventListener('input', onChatSearchInput);
 
